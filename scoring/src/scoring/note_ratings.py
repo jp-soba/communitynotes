@@ -302,11 +302,20 @@ def get_ratings_with_scores(
   ]
   scoredNoteIds = scoredNotes[c.noteIdKey]
   ratingNoteIds = ratingsBeforeNoteStatus[c.noteIdKey]
+  # Both keys are numpy int64, or both are null-free int64[pyarrow].
+  def _is_int64_key(ids: pd.Series) -> bool:
+    return ids.dtype == np.dtype("int64") or (
+      isinstance(ids.dtype, pd.ArrowDtype)
+      and str(ids.dtype) == "int64[pyarrow]"
+      and not ids.isna().any()
+    )
+
   if not (
     scoredNotes.columns.is_unique
     and ratingsBeforeNoteStatus.columns.is_unique
-    and scoredNoteIds.dtype == np.dtype("int64")
-    and ratingNoteIds.dtype == np.dtype("int64")
+    and _is_int64_key(scoredNoteIds)
+    and _is_int64_key(ratingNoteIds)
+    and scoredNoteIds.dtype == ratingNoteIds.dtype
     and scoredNoteIds.is_unique
   ):
     return ratingsBeforeNoteStatus[ratingCols].merge(
@@ -315,7 +324,9 @@ def get_ratings_with_scores(
     )
   # An inner merge against unique note IDs keeps the matching ratings in their original order,
   # so the same frame is built by looking up each rating's scoredNotes row position.
-  scoredPositions = pd.Index(scoredNoteIds.to_numpy()).get_indexer(ratingNoteIds.to_numpy())
+  scoredPositions = pd.Index(scoredNoteIds.to_numpy(dtype=np.int64)).get_indexer(
+    ratingNoteIds.to_numpy(dtype=np.int64)
+  )
   matched = np.flatnonzero(scoredPositions >= 0)
   scoredPositions = scoredPositions[matched]
   if list(ratingsBeforeNoteStatus.columns) != ratingCols:
@@ -355,10 +366,13 @@ def get_valid_ratings(
     ratingsWithScores[c.currentlyRatedHelpfulBoolKey]
     | ratingsWithScores[c.currentlyRatedNotHelpfulBoolKey]
   ) & ((ratingsWithScores[c.helpfulNumKey] == 1) | (ratingsWithScores[c.helpfulNumKey] == 0))
-  if isinstance(validRatingMask, pd.Series) and validRatingMask.dtype == np.dtype("bool"):
+  if isinstance(validRatingMask, pd.Series) and (
+    validRatingMask.dtype == np.dtype("bool")
+    or (str(validRatingMask.dtype) == "bool[pyarrow]" and not validRatingMask.isna().any())
+  ):
     # Selecting the rows by position yields the filtered rows as a new frame in a single copy.
     binaryRatingsOnNotesWithStatusLabels = ratingsWithScores.take(
-      np.flatnonzero(validRatingMask.to_numpy())
+      np.flatnonzero(validRatingMask.to_numpy(dtype=bool))
     )
   else:
     binaryRatingsOnNotesWithStatusLabels = ratingsWithScores[validRatingMask].copy()

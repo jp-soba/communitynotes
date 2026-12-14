@@ -214,6 +214,28 @@ def _left_merge_rater_factors(ratings: pd.DataFrame, raterFactors: pd.DataFrame)
   return ratings.merge(raterFactors, how="left")
 
 
+def _has_unique_note_rater_pairs(ratings: pd.DataFrame) -> bool:
+  """Return len(ratings) == len(ratings[[noteId, raterParticipantId]].drop_duplicates()).
+
+  For int64 ID columns each ID is replaced by a dense code and the pair is packed into a
+  single int64 key which is sorted in place, so no frame of pairs is materialized.
+  """
+  noteIds = ratings[c.noteIdKey]
+  raterIds = ratings[c.raterParticipantIdKey]
+  if noteIds.dtype == np.int64 and raterIds.dtype == np.int64:
+    key, uniqueNotes = pd.factorize(noteIds.to_numpy())
+    raterCodes, uniqueRaters = pd.factorize(raterIds.to_numpy())
+    numRaters = max(len(uniqueRaters), 1)
+    if key.dtype == np.int64 and len(uniqueNotes) * numRaters < 2**62:
+      key *= numRaters
+      key += raterCodes
+      del raterCodes
+      key.sort()
+      return not bool((key[1:] == key[:-1]).any())
+    del key, raterCodes
+  return len(ratings) == len(ratings[[c.noteIdKey, c.raterParticipantIdKey]].drop_duplicates())
+
+
 def _set_to_list(series: pd.Series) -> List:
   """Helper function to convert a Series containing sets to lists."""
   assert isinstance(series, pd.Series)
@@ -888,7 +910,7 @@ class PFlipPlusModel(object):
     Returns:
       pd.DataFrame containing one row per note and one column containing all user rating tags.
     """
-    summary = ratings[[c.noteIdKey, _RATER_FACTOR, c.helpfulnessLevelKey]].copy()
+    summary = ratings[[c.noteIdKey, _RATER_FACTOR, c.helpfulnessLevelKey]]
     summary = summary[~summary[_RATER_FACTOR].isna()]
     summary[_NEGATIVE] = summary[_RATER_FACTOR] < -0.3
     summary[_NEUTRAL] = (summary[_RATER_FACTOR] >= -0.3) & (summary[_RATER_FACTOR] <= 0.3)
@@ -922,7 +944,7 @@ class PFlipPlusModel(object):
         factors for Helpful ratings.
     """
     # Prune ratings to only include Helpful ratings from users with a factor
-    ratings = ratings[[c.noteIdKey, _RATER_FACTOR, c.helpfulnessLevelKey]].copy()
+    ratings = ratings[[c.noteIdKey, _RATER_FACTOR, c.helpfulnessLevelKey]]
     ratings = ratings[~ratings[_RATER_FACTOR].isna()]
     ratings = ratings[ratings[c.helpfulnessLevelKey] == c.helpfulValueTsv]
     ratings = ratings.drop(columns=c.helpfulnessLevelKey)
@@ -1298,7 +1320,7 @@ class PFlipPlusModel(object):
       + c.helpfulTagsTSVOrder
       + c.notHelpfulTagsTSVOrder,
     )
-    assert len(ratings) == len(ratings[[c.noteIdKey, c.raterParticipantIdKey]].drop_duplicates())
+    assert _has_unique_note_rater_pairs(ratings)
     # Associate rater factors
     raterFactors = self._compute_rater_factors(prescoringRaterModelOutput)
     assert len(raterFactors) == raterFactors[c.raterParticipantIdKey].nunique()

@@ -231,11 +231,25 @@ def get_visible_rating_counts(
   )
   del validRatings
 
-  historyCounts = (
-    ratingsWithScores[[c.raterParticipantIdKey, c.awaitingMoreRatingsBoolKey]]
-    .groupby(c.raterParticipantIdKey)
-    .sum()
-  )
+  if (
+    ratingsWithScores.columns.is_unique
+    and ratingsWithScores[c.awaitingMoreRatingsBoolKey].dtype == np.dtype("bool")
+    and ratingsWithScores[c.raterParticipantIdKey].dtype == np.dtype("int64")
+  ):
+    # Grouping the single value column by the rater column yields the same per-rater sums as
+    # grouping a two-column frame.
+    historyCounts = (
+      ratingsWithScores[c.awaitingMoreRatingsBoolKey]
+      .groupby(ratingsWithScores[c.raterParticipantIdKey])
+      .sum()
+      .to_frame()
+    )
+  else:
+    historyCounts = (
+      ratingsWithScores[[c.raterParticipantIdKey, c.awaitingMoreRatingsBoolKey]]
+      .groupby(c.raterParticipantIdKey)
+      .sum()
+    )
   del ratingsWithScores
   historyCounts[c.ratingsAwaitingMoreRatings] = historyCounts[c.awaitingMoreRatingsBoolKey]
   ratedAfterDecision = _get_rated_after_decision(ratings, noteStatusHistory)

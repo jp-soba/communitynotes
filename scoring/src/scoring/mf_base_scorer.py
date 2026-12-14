@@ -81,6 +81,78 @@ def coalesce_columns(
   return df
 
 
+def _int64_values_or_none(values: pd.Series) -> Optional[np.ndarray]:
+  """Returns the values as an int64 array for numpy or null-free arrow int64 columns."""
+  if values.dtype == np.dtype("int64"):
+    return values.to_numpy()
+  if str(values.dtype) == "int64[pyarrow]" and not values.isna().any():
+    return values.to_numpy(dtype=np.int64)
+  return None
+
+
+def _select_stable_init_rows_by_lookup(
+  ratingsForTraining: pd.DataFrame,
+  userEnrollmentRaw: pd.DataFrame,
+  modelingGroupToInitializeForStability: int,
+  minPercentRatingsFromModelingGroup: float,
+  minNumRatingsToIncludeInStableInitialization: int,
+  positionKey: str,
+) -> Optional[pd.DataFrame]:
+  """Selects stable-init rows with per-rater lookups instead of row-level joins.
+
+  Returns a frame with the selected row positions and the columns added by the selection,
+  or None when the inputs are outside the cases the lookup handles.
+  """
+  if not userEnrollmentRaw.columns.is_unique:
+    return None
+  if c.participantIdKey not in userEnrollmentRaw or c.modelingGroupKey not in userEnrollmentRaw:
+    return None
+  enrollIds = userEnrollmentRaw[c.participantIdKey]
+  modelingGroups = userEnrollmentRaw[c.modelingGroupKey]
+  raterIds = _int64_values_or_none(ratingsForTraining[c.raterParticipantIdKey])
+  noteIds = _int64_values_or_none(ratingsForTraining[c.noteIdKey])
+  if not (
+    raterIds is not None
+    and noteIds is not None
+    and enrollIds.dtype == np.dtype("int64")
+    and modelingGroups.dtype in (np.dtype("int64"), np.dtype("float64"))
+    and enrollIds.is_unique
+  ):
+    return None
+  # Positions of ratings whose rater has an enrollment row, in rating order.
+  enrollLoc = pd.Index(enrollIds.to_numpy()).get_indexer(raterIds)
+  del raterIds
+  matched = np.flatnonzero(enrollLoc >= 0)
+  enrollLoc = enrollLoc[matched]
+  fromGroup = (
+    modelingGroups.to_numpy()[enrollLoc] == modelingGroupToInitializeForStability
+  )
+  if not (isinstance(fromGroup, np.ndarray) and fromGroup.dtype == np.dtype("bool")):
+    return None
+  # Per-note rating counts and counts from the modeling group.
+  noteCodes, uniqueNotes = pd.factorize(noteIds[matched])
+  del noteIds
+  ratingCount = np.bincount(noteCodes, minlength=len(uniqueNotes)).astype(np.int64)
+  groupCount = np.bincount(noteCodes[fromGroup], minlength=len(uniqueNotes)).astype(np.int64)
+  percentFromGroup = groupCount / ratingCount
+  keepNote = (percentFromGroup >= minPercentRatingsFromModelingGroup) & (
+    ratingCount >= minNumRatingsToIncludeInStableInitialization
+  )
+  keep = fromGroup & keepNote[noteCodes]
+  del noteCodes
+  enrollLoc = enrollLoc[keep]
+  selected = pd.DataFrame(
+    {
+      positionKey: matched[keep],
+      c.participantIdKey: enrollIds.to_numpy()[enrollLoc],
+      c.modelingGroupKey: modelingGroups.to_numpy()[enrollLoc],
+      c.ratingFromInitialModelingGroupKey: fromGroup[keep],
+    }
+  )
+  assert len(selected) > 0, "No ratings from stable initialization modeling group."
+  return selected
+
+
 def get_ratings_for_stable_init(
   ratingsForTraining: pd.DataFrame,
   userEnrollmentRaw: pd.DataFrame,
@@ -112,16 +184,25 @@ def get_ratings_for_stable_init(
   ):
     # Select the rows using the id columns plus a row position, then gather the full rows
     # by position and attach the columns added by the selection.
-    idRatings = ratingsForTraining[[c.noteIdKey, c.raterParticipantIdKey]].copy()
-    idRatings[positionKey] = np.arange(len(idRatings), dtype=np.int64)
-    selected = get_ratings_for_stable_init(
-      idRatings,
+    selected = _select_stable_init_rows_by_lookup(
+      ratingsForTraining,
       userEnrollmentRaw,
       modelingGroupToInitializeForStability,
       minPercentRatingsFromModelingGroup,
       minNumRatingsToIncludeInStableInitialization,
+      positionKey,
     )
-    del idRatings
+    if selected is None:
+      idRatings = ratingsForTraining[[c.noteIdKey, c.raterParticipantIdKey]].copy()
+      idRatings[positionKey] = np.arange(len(idRatings), dtype=np.int64)
+      selected = get_ratings_for_stable_init(
+        idRatings,
+        userEnrollmentRaw,
+        modelingGroupToInitializeForStability,
+        minPercentRatingsFromModelingGroup,
+        minNumRatingsToIncludeInStableInitialization,
+      )
+      del idRatings
     ratingsForStableInitialization = ratingsForTraining.iloc[
       selected[positionKey].to_numpy(dtype=np.int64)
     ].reset_index(drop=True)
