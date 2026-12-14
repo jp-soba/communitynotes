@@ -619,6 +619,28 @@ class PFlipPlusModel(object):
     # the remaining rating columns are gathered once for the surviving rows.
     beforeMerge = len(ratings)
     rowPos = "_rowPos"
+    cutoffNoteIds = scoredNotes[c.noteIdKey]
+    if (
+      ratings.columns.is_unique
+      and _SCORING_CUTOFF_MTS not in ratings.columns
+      and ratings[c.noteIdKey].dtype == np.dtype("int64")
+      and cutoffNoteIds.dtype == np.dtype("int64")
+      and cutoffNoteIds.is_unique
+    ):
+      # With unique int64 note IDs the join is a positional lookup of each rating's cutoff:
+      # every rating must match exactly one note and the rows keep the order of ratings.
+      indexer = pd.Index(cutoffNoteIds.to_numpy()).get_indexer(ratings[c.noteIdKey].to_numpy())
+      assert (indexer >= 0).all()
+      cutoffs = pd.Series(scoredNotes[_SCORING_CUTOFF_MTS].array.take(indexer), copy=False)
+      del indexer
+      mask = pd.Series(ratings[c.createdAtMillisKey].array, copy=False) <= cutoffs
+      del cutoffs
+      positions = np.flatnonzero(mask.to_numpy(dtype=bool, na_value=False))
+      del mask
+      keptIndex = pd.RangeIndex(len(ratings)).take(positions)
+      return pd.concat(
+        [ratings[col].iloc[positions].set_axis(keptIndex) for col in ratings.columns], axis=1
+      )
     kept = ratings[[c.noteIdKey, c.createdAtMillisKey]].assign(
       **{rowPos: np.arange(len(ratings))}
     )
@@ -840,10 +862,30 @@ class PFlipPlusModel(object):
     Returns:
       pd.DataFrame containing one row per note and one column per rating tag.
     """
-    tags = ratings[[c.noteIdKey] + c.helpfulTagsTSVOrder + c.notHelpfulTagsTSVOrder].copy()
     total_ratings = "total_ratings"
-    tags[total_ratings] = 1
-    tags = tags.groupby(c.noteIdKey).sum().reset_index(drop=False)
+    tagCols = c.helpfulTagsTSVOrder + c.notHelpfulTagsTSVOrder
+    if (
+      ratings.columns.is_unique
+      and len(tagCols) > 0
+      and len(set(tagCols + [c.noteIdKey, total_ratings])) == len(tagCols) + 2
+    ):
+      # Sum a few tag columns at a time; every part shares the same sorted noteId index,
+      # so the parts align positionally when concatenated in the original column order.
+      parts = []
+      for start in range(0, len(tagCols), 4):
+        part = tagCols[start : start + 4]
+        parts.append(ratings[[c.noteIdKey] + part].groupby(c.noteIdKey).sum())
+      counts = ratings[[c.noteIdKey]].copy()
+      counts[total_ratings] = 1
+      parts.append(counts.groupby(c.noteIdKey).sum())
+      del counts
+      tags = pd.concat(parts, axis=1)
+      del parts
+      tags = tags.reset_index(drop=False)
+    else:
+      tags = ratings[[c.noteIdKey] + tagCols].copy()
+      tags[total_ratings] = 1
+      tags = tags.groupby(c.noteIdKey).sum().reset_index(drop=False)
     tags[c.helpfulTagsTSVOrder + c.notHelpfulTagsTSVOrder] = (
       tags[c.helpfulTagsTSVOrder + c.notHelpfulTagsTSVOrder]
       .astype(float)
