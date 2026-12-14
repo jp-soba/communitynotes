@@ -1090,8 +1090,11 @@ class GaussianScorer(Scorer):
         c.notHelpfulIrrelevantSourcesTagKey,
         c.notHelpfulSourcesMissingOrUnreliableTagKey,
       ]
+      narrowTraining = not self._saveIntermediateState and all(
+        col in ratings.columns for col in trainingCols
+      )
       ratingsForTraining = self._prepare_data_for_scoring(
-        ratings if self._saveIntermediateState else ratings[trainingCols], final=True
+        ratings[trainingCols] if narrowTraining else ratings, final=True
       )
     if self._saveIntermediateState:
       self.ratingsForTraining = ratingsForTraining

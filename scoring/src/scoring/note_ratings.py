@@ -80,6 +80,92 @@ def is_crnh_ratio(
   )
 
 
+def _get_ratings_before_note_status_by_position(
+  ratings: pd.DataFrame,
+  noteStatusHistory: pd.DataFrame,
+  log: bool,
+  columns: List[str],
+) -> Optional[pd.DataFrame]:
+  """get_ratings_before_note_status_and_public_tsv restricted to `columns` of ratings.
+
+  Looks up the note timestamps of every rating as arrays, evaluates the same conditions on
+  them and gathers the selected rows of ratings once, instead of merging all ratings with
+  noteStatusHistory.  Returns None when the result could differ from the merge-based code:
+  duplicate noteIds in noteStatusHistory, columns outside ratings, or repeated
+  (rater, note) pairs among ratings on notes created before tombstones launched.
+  """
+  ratingCols = [c.raterParticipantIdKey, c.noteIdKey, c.helpfulNumKey, c.createdAtMillisKey]
+  noteIds = noteStatusHistory[c.noteIdKey]
+  if not (set(columns) <= set(ratingCols) and noteIds.is_unique):
+    return None
+  notePositions = pd.Index(noteIds).get_indexer(ratings[c.noteIdKey])
+  # Trailing NaN so that ratings on notes missing from noteStatusHistory (position -1) get NaN.
+  noteCreatedMillis = np.append(
+    noteStatusHistory[c.createdAtMillisKey].to_numpy(dtype=np.float64, na_value=np.nan), np.nan
+  )[notePositions]
+  mostRecentNonNMRMillis = np.append(
+    noteStatusHistory[c.timestampMillisOfNoteMostRecentNonNMRLabelKey].to_numpy(
+      dtype=np.float64, na_value=np.nan
+    ),
+    np.nan,
+  )[notePositions]
+  del notePositions
+  ratingCreatedMillis = ratings[c.createdAtMillisKey].to_numpy()
+  with np.errstate(invalid="ignore"):
+    createdBeforeMostRecentNMRLabel = np.isnan(mostRecentNonNMRMillis) | (
+      ratingCreatedMillis < mostRecentNonNMRMillis
+    )
+    del mostRecentNonNMRMillis
+    createdBeforePublicTSVReleased = ratingCreatedMillis - noteCreatedMillis < c.publicTSVTimeDelay
+    noteCreatedBeforeNoteStatusHistory = noteCreatedMillis < c.deletedNoteTombstonesLaunchTime
+  del noteCreatedMillis
+
+  # Ratings on old notes, labelled by row position like the rows of the merged frame.
+  oldNotePositions = np.flatnonzero(noteCreatedBeforeNoteStatusHistory)
+  oldNoteRatings = pd.DataFrame(
+    {
+      col: ratings[col].array.take(oldNotePositions)
+      for col in [c.raterParticipantIdKey, c.noteIdKey, c.createdAtMillisKey]
+    },
+    index=oldNotePositions,
+  )
+  if oldNoteRatings.duplicated(subset=[c.raterParticipantIdKey, c.noteIdKey]).any():
+    return None
+  first5Positions = (
+    oldNoteRatings[createdBeforePublicTSVReleased[oldNotePositions]]
+    .sort_values(c.createdAtMillisKey)
+    .groupby(c.noteIdKey)
+    .head(_maxHistoricalValidRatings)
+    .index.to_numpy()
+  )
+  del oldNoteRatings, oldNotePositions
+  newNotePositions = np.flatnonzero(
+    np.invert(noteCreatedBeforeNoteStatusHistory)
+    & createdBeforePublicTSVReleased
+    & createdBeforeMostRecentNMRLabel
+  )
+  del createdBeforePublicTSVReleased, createdBeforeMostRecentNMRLabel
+  if log:
+    logger.info(
+      f"Total ratings: {np.invert(noteCreatedBeforeNoteStatusHistory).sum()} post-tombstones and {(noteCreatedBeforeNoteStatusHistory).sum()} pre-tombstones"
+    )
+    logger.info(
+      f"Total ratings created before statuses: {len(newNotePositions) + len(first5Positions)}, including {len(newNotePositions)} post-tombstones and {len(first5Positions)} pre-tombstones."
+    )
+  del noteCreatedBeforeNoteStatusHistory
+  # Rows on new notes keep their position as label; rows on old notes are labelled from zero,
+  # as the frame they came from in the merge-based code is.
+  positions = np.concatenate([newNotePositions, first5Positions])
+  labels = np.concatenate([newNotePositions, np.arange(len(first5Positions))])
+  del newNotePositions, first5Positions
+  assert len(positions) <= len(ratings)
+  return pd.DataFrame(
+    {col: ratings[col].array.take(positions) for col in columns},
+    index=pd.Index(labels),
+    copy=False,
+  )
+
+
 def get_ratings_before_note_status_and_public_tsv(
   ratings: pd.DataFrame,
   noteStatusHistory: pd.DataFrame,
@@ -98,6 +184,12 @@ def get_ratings_before_note_status_and_public_tsv(
   Returns:
       pd.DataFrame combinedRatingsBeforeStatus ratings that were created early enough to be valid ratings
   """
+  if columns is not None:
+    combinedRatingsBeforeStatus = _get_ratings_before_note_status_by_position(
+      ratings, noteStatusHistory, log, columns
+    )
+    if combinedRatingsBeforeStatus is not None:
+      return combinedRatingsBeforeStatus
   right_suffix = "_note"
   ratingsWithNoteLabelInfo = ratings[
     [c.raterParticipantIdKey, c.noteIdKey, c.helpfulNumKey, c.createdAtMillisKey]
