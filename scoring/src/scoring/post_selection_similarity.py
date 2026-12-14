@@ -7,6 +7,7 @@ import sys
 from typing import Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 from . import constants as c
+from .pandas_utils import mask_memory_key
 
 import numpy as np
 import pandas as pd
@@ -644,7 +645,8 @@ def _build_sorted_window_inputs(
   arrays cover ratings on notes with tweetId != -1 from raters with at least minUniquePosts
   distinct tweets, sorted by ``(tweet, note, createdAtMillis)`` with ties in ratings order.
   N is the number of distinct (tweetId, rater) pairs before the rater filter.  Returns None
-  when the inputs are not plain int64 columns with unique note IDs and packable rater IDs.
+  when the inputs are not plain int64 columns (tweet IDs may also be an object column) with
+  unique note IDs and packable rater IDs.
   """
   noteIdCol = notes[c.noteIdKey]
   tweetIdCol = notes[c.tweetIdKey]
@@ -654,10 +656,8 @@ def _build_sorted_window_inputs(
   if (
     len(notes) == 0
     or len(ratings) == 0
-    or not all(
-      _is_int64(col)
-      for col in (noteIdCol, tweetIdCol, ratingNoteCol, ratingRaterCol, ratingMillisCol)
-    )
+    or not all(_is_int64(col) for col in (noteIdCol, ratingNoteCol, ratingRaterCol, ratingMillisCol))
+    or not (_is_int64(tweetIdCol) or tweetIdCol.dtype == object)
     or not noteIdCol.is_unique
   ):
     return None
@@ -673,16 +673,19 @@ def _build_sorted_window_inputs(
   noteIdArr = noteIdCol.to_numpy()
   noteOrder = np.argsort(noteIdArr, kind="stable")
   sortedNoteIds = noteIdArr[noteOrder]
-  sortedTweetIds = tweetIdCol.to_numpy()[noteOrder]
   numNotes = len(sortedNoteIds)
   lastPos = numNotes - 1
-  _, tweetCodeOfNote = np.unique(sortedTweetIds, return_inverse=True)
-  tweetCodeOfNote = tweetCodeOfNote.reshape(-1).astype(np.int64, copy=False)
+  # Tweet codes identify equal tweet IDs; notes with a missing tweet ID are not supported.
+  tweetCodes = pd.factorize(tweetIdCol)[0]
+  if bool((tweetCodes < 0).any()):
+    return None
+  tweetCodeOfNote = tweetCodes.astype(np.int64, copy=False)[noteOrder]
+  del tweetCodes
   rankOrder = np.lexsort((sortedNoteIds, tweetCodeOfNote))
   noteRank = np.empty(numNotes, dtype=np.int32)
   noteRank[rankOrder] = np.arange(numNotes, dtype=np.int32)
   rankTweetCode = tweetCodeOfNote[rankOrder]
-  noteHasTweet = sortedTweetIds != -1
+  noteHasTweet = ((tweetIdCol != -1) & (tweetIdCol != "-1")).to_numpy(dtype=bool)[noteOrder]
 
   # Per-rating note rank, or -1 when the rating is dropped.
   rowRank = np.empty(n, dtype=np.int32)
@@ -1108,16 +1111,17 @@ def _select_ratings_by_position(
   """
   data = {}
   # Masked integer columns that share one mask array in ratings share one in the result too.
-  takenMasks: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+  takenMasks: Dict[Tuple[int, int, int], Tuple[np.ndarray, np.ndarray]] = {}
   for col in columns:
     series = ratings.pop(col) if consumeRatings else ratings[col]
     values = series.array
     del series
     if isinstance(values, pd.arrays.IntegerArray):
       mask = values._mask
-      if id(mask) not in takenMasks:
-        takenMasks[id(mask)] = (mask, mask[positions])
-      data[col] = pd.arrays.IntegerArray(values._data[positions], takenMasks[id(mask)][1])
+      key = mask_memory_key(mask)
+      if key not in takenMasks:
+        takenMasks[key] = (mask, mask[positions])
+      data[col] = pd.arrays.IntegerArray(values._data[positions], takenMasks[key][1])
     else:
       data[col] = values.take(positions)
     del values

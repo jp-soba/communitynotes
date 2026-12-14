@@ -755,6 +755,11 @@ def patch_pandas(main: Callable) -> Callable:
   return _inner
 
 
+def mask_memory_key(mask: np.ndarray) -> Tuple[int, int, int]:
+  """Key that is equal for mask arrays viewing the same memory (start, length and stride)."""
+  return (mask.__array_interface__["data"][0], mask.shape[0], mask.strides[0])
+
+
 def take_rows_consuming(
   df: pd.DataFrame, selector: np.ndarray, index: Optional[pd.Index] = None
 ) -> pd.DataFrame:
@@ -770,14 +775,16 @@ def take_rows_consuming(
       df.index = index
     return df
   columns: Dict[str, Any] = {}
-  selectedMasks: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+  # Values keep a reference to each source mask, so its memory address stays a valid key.
+  selectedMasks: Dict[Tuple[int, int, int], Tuple[np.ndarray, np.ndarray]] = {}
   for col in list(df.columns):
     values = df.pop(col).array
     if isinstance(values, pd.arrays.IntegerArray):
       mask = values._mask
-      if id(mask) not in selectedMasks:
-        selectedMasks[id(mask)] = (mask, mask[selector])
-      columns[col] = pd.arrays.IntegerArray(values._data[selector], selectedMasks[id(mask)][1])
+      key = mask_memory_key(mask)
+      if key not in selectedMasks:
+        selectedMasks[key] = (mask, mask[selector])
+      columns[col] = pd.arrays.IntegerArray(values._data[selector], selectedMasks[key][1])
     else:
       columns[col] = values[selector]
     del values
