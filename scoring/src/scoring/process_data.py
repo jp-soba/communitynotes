@@ -913,9 +913,38 @@ def filter_ratings(
     valid_raters = rater_counts[rater_counts >= minNumRatingsPerRater].index
     return ratings[ratings[c.raterParticipantIdKey].isin(valid_raters)]
 
-  ratings = filter_notes(ratings)
-  ratings = filter_raters(ratings)
-  ratings = filter_notes(ratings)
+  def valid_mask(values, minCount):
+    # Positional mask of the values which occur at least minCount times.
+    ids = pd.Series(values, copy=False)
+    counts = ids.value_counts()
+    return ids.isin(counts[counts >= minCount].index).to_numpy(dtype=bool)
+
+  if ratings.columns.is_unique:
+    # Apply the note, rater and note filters to the id columns alone, tracking the
+    # positions of surviving rows, and select the rows of the full frame once.
+    noteIds = ratings[c.noteIdKey].array
+    raterIds = ratings[c.raterParticipantIdKey].array
+    mask = valid_mask(noteIds, minNumRatersPerNote)
+    positions = np.flatnonzero(mask)
+    noteIds = noteIds[mask]
+    raterIds = raterIds[mask]
+    mask = valid_mask(raterIds, minNumRatingsPerRater)
+    del raterIds
+    positions = positions[mask]
+    noteIds = noteIds[mask]
+    mask = valid_mask(noteIds, minNumRatersPerNote)
+    del noteIds
+    positions = positions[mask]
+    del mask
+    keep = np.zeros(len(ratings), dtype=bool)
+    keep[positions] = True
+    del positions
+    ratings = ratings[keep]
+    del keep
+  else:
+    ratings = filter_notes(ratings)
+    ratings = filter_raters(ratings)
+    ratings = filter_notes(ratings)
 
   if log:
     # Log final details

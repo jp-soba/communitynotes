@@ -294,19 +294,36 @@ def get_ratings_with_scores(
     columns=[c.raterParticipantIdKey, c.helpfulNumKey, c.noteIdKey, c.createdAtMillisKey],
   )
 
-  ratingsWithScores = ratingsBeforeNoteStatus[
-    [c.raterParticipantIdKey, c.helpfulNumKey, c.noteIdKey, c.createdAtMillisKey]
-  ].merge(
-    scoredNotes[
-      [
-        c.noteIdKey,
-        c.currentlyRatedHelpfulBoolKey,
-        c.currentlyRatedNotHelpfulBoolKey,
-        c.awaitingMoreRatingsBoolKey,
-      ]
-    ],
-    on=c.noteIdKey,
-  )
+  ratingCols = [c.raterParticipantIdKey, c.helpfulNumKey, c.noteIdKey, c.createdAtMillisKey]
+  scoreCols = [
+    c.currentlyRatedHelpfulBoolKey,
+    c.currentlyRatedNotHelpfulBoolKey,
+    c.awaitingMoreRatingsBoolKey,
+  ]
+  scoredNoteIds = scoredNotes[c.noteIdKey]
+  ratingNoteIds = ratingsBeforeNoteStatus[c.noteIdKey]
+  if not (
+    scoredNotes.columns.is_unique
+    and ratingsBeforeNoteStatus.columns.is_unique
+    and scoredNoteIds.dtype == np.dtype("int64")
+    and ratingNoteIds.dtype == np.dtype("int64")
+    and scoredNoteIds.is_unique
+  ):
+    return ratingsBeforeNoteStatus[ratingCols].merge(
+      scoredNotes[[c.noteIdKey] + scoreCols],
+      on=c.noteIdKey,
+    )
+  # An inner merge against unique note IDs keeps the matching ratings in their original order,
+  # so the same frame is built by looking up each rating's scoredNotes row position.
+  scoredPositions = pd.Index(scoredNoteIds.to_numpy()).get_indexer(ratingNoteIds.to_numpy())
+  matched = np.flatnonzero(scoredPositions >= 0)
+  scoredPositions = scoredPositions[matched]
+  if list(ratingsBeforeNoteStatus.columns) != ratingCols:
+    ratingsBeforeNoteStatus = ratingsBeforeNoteStatus[ratingCols]
+  ratingsWithScores = ratingsBeforeNoteStatus.take(matched)
+  ratingsWithScores.index = pd.RangeIndex(len(ratingsWithScores))
+  for col in scoreCols:
+    ratingsWithScores[col] = scoredNotes[col]._values.take(scoredPositions)
   return ratingsWithScores
 
 
@@ -334,13 +351,18 @@ def get_valid_ratings(
   if ratingsWithScores is None:
     ratingsWithScores = get_ratings_with_scores(ratings, noteStatusHistory, scoredNotes, log)
 
-  binaryRatingsOnNotesWithStatusLabels = ratingsWithScores[
-    (
-      ratingsWithScores[c.currentlyRatedHelpfulBoolKey]
-      | ratingsWithScores[c.currentlyRatedNotHelpfulBoolKey]
+  validRatingMask = (
+    ratingsWithScores[c.currentlyRatedHelpfulBoolKey]
+    | ratingsWithScores[c.currentlyRatedNotHelpfulBoolKey]
+  ) & ((ratingsWithScores[c.helpfulNumKey] == 1) | (ratingsWithScores[c.helpfulNumKey] == 0))
+  if isinstance(validRatingMask, pd.Series) and validRatingMask.dtype == np.dtype("bool"):
+    # Selecting the rows by position yields the filtered rows as a new frame in a single copy.
+    binaryRatingsOnNotesWithStatusLabels = ratingsWithScores.take(
+      np.flatnonzero(validRatingMask.to_numpy())
     )
-    & ((ratingsWithScores[c.helpfulNumKey] == 1) | (ratingsWithScores[c.helpfulNumKey] == 0))
-  ].copy()
+  else:
+    binaryRatingsOnNotesWithStatusLabels = ratingsWithScores[validRatingMask].copy()
+  del validRatingMask
   binaryRatingsOnNotesWithStatusLabels[c.ratingCountKey] = 1
 
   helpfulRatingOnCrhNote = (

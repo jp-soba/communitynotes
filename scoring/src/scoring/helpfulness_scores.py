@@ -225,9 +225,34 @@ def filter_ratings_by_helpfulness_scores(
   includedUsers = helpfulnessScores.loc[
     helpfulnessScores[c.aboveHelpfulnessThresholdKey].fillna(False), [c.raterParticipantIdKey]
   ]
-  ratingsHelpfulnessScoreFiltered = includedUsers.merge(
-    ratingsForTraining, on=c.raterParticipantIdKey
-  )
+  positionKey = "_ratingPosition"
+  if ratingsForTraining.columns.is_unique and positionKey not in ratingsForTraining.columns:
+    # Merge only the key with row positions, then gather the remaining columns once.  The rows,
+    # row order, column order, index and dtypes equal those of merging the full ratings frame.
+    raterIds = ratingsForTraining[c.raterParticipantIdKey]
+    matched = includedUsers.merge(
+      pd.DataFrame(
+        {
+          c.raterParticipantIdKey: pd.Series(raterIds.array, dtype=raterIds.dtype, copy=False),
+          positionKey: np.arange(len(ratingsForTraining), dtype=np.int64),
+        },
+        copy=False,
+      ),
+      on=c.raterParticipantIdKey,
+    )
+    positions = matched[positionKey].to_numpy()
+    columns = {c.raterParticipantIdKey: matched[c.raterParticipantIdKey]}
+    del matched, raterIds
+    for col in ratingsForTraining.columns:
+      if col != c.raterParticipantIdKey:
+        values = ratingsForTraining[col]
+        columns[col] = pd.Series(values.array.take(positions), dtype=values.dtype, copy=False)
+    ratingsHelpfulnessScoreFiltered = pd.DataFrame(columns, copy=False)
+    del columns, positions
+  else:
+    ratingsHelpfulnessScoreFiltered = includedUsers.merge(
+      ratingsForTraining, on=c.raterParticipantIdKey
+    )
 
   if log:
     logger.info(f"Unique Raters: {len(np.unique(ratingsForTraining[c.raterParticipantIdKey]))}")

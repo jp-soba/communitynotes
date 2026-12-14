@@ -99,6 +99,36 @@ def get_ratings_for_stable_init(
   Returns:
       DF containing a subset of ratings
   """
+  positionKey = "_ratingPosition"
+  addedCols = [c.participantIdKey, c.modelingGroupKey, c.ratingFromInitialModelingGroupKey]
+  if (
+    ratingsForTraining.columns.is_unique
+    and len(ratingsForTraining.columns) > 2
+    and c.noteIdKey in ratingsForTraining
+    and c.raterParticipantIdKey in ratingsForTraining
+    and not any(
+      col in ratingsForTraining for col in addedCols + [positionKey, c.ratingCountKey]
+    )
+  ):
+    # Select the rows using the id columns plus a row position, then gather the full rows
+    # by position and attach the columns added by the selection.
+    idRatings = ratingsForTraining[[c.noteIdKey, c.raterParticipantIdKey]].copy()
+    idRatings[positionKey] = np.arange(len(idRatings), dtype=np.int64)
+    selected = get_ratings_for_stable_init(
+      idRatings,
+      userEnrollmentRaw,
+      modelingGroupToInitializeForStability,
+      minPercentRatingsFromModelingGroup,
+      minNumRatingsToIncludeInStableInitialization,
+    )
+    del idRatings
+    ratingsForStableInitialization = ratingsForTraining.iloc[
+      selected[positionKey].to_numpy(dtype=np.int64)
+    ].reset_index(drop=True)
+    for col in addedCols:
+      ratingsForStableInitialization[col] = selected[col]
+    return ratingsForStableInitialization
+
   ratingsForTrainingWithModelingGroup = ratingsForTraining.merge(
     userEnrollmentRaw[[c.participantIdKey, c.modelingGroupKey]],
     left_on=c.raterParticipantIdKey,

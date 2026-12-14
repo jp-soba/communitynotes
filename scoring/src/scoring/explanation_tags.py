@@ -90,7 +90,20 @@ def get_top_nonhelpful_tags_per_author(
   with c.time_block("NH Tags: Top 2 per note"):
     # Aggregate ratings by note ID
     tagCols = c.notHelpfulTagsTiebreakOrder[::-1]  # Put winning tags at front.
-    noteTagTotals = reputationFilteredRatings[[c.noteIdKey] + tagCols].groupby(c.noteIdKey).sum()
+    noteTagTotals = None
+    if reputationFilteredRatings.columns.is_unique and len(set(tagCols)) == len(tagCols):
+      # Sum one tag column at a time grouped by noteId; every per-column result has the same
+      # sorted noteId index, so placing them side by side equals the single wide groupby.
+      noteIds = reputationFilteredRatings[c.noteIdKey]
+      tagTotals = [reputationFilteredRatings[col].groupby(noteIds).sum() for col in tagCols]
+      if all(
+        (total.index.name == c.noteIdKey) and total.index.equals(tagTotals[0].index)
+        for total in tagTotals
+      ):
+        noteTagTotals = pd.concat(tagTotals, axis=1)
+      del noteIds, tagTotals
+    if noteTagTotals is None:
+      noteTagTotals = reputationFilteredRatings[[c.noteIdKey] + tagCols].groupby(c.noteIdKey).sum()
 
     # Filter tags and apply minimum rating threshold
     filteredTags = noteTagTotals.where(lambda x: x >= c.minRatingsToGetTag)

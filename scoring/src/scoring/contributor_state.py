@@ -5,6 +5,7 @@ from . import constants as c, explanation_tags
 from .helpfulness_scores import author_helpfulness
 from .note_ratings import get_ratings_with_scores, get_valid_ratings
 
+import numpy as np
 import pandas as pd
 
 
@@ -152,16 +153,41 @@ def _get_rated_after_decision(
   ), f"assigning a status timestamp shouldn't decrease number of ratings: {totalRatingInfos} vs. {len(ratings)}"
   logger.info("Calculating ratedAfterDecision:")
   logger.info(f"  Total ratings: {totalRatingInfos}")
-  # Notes without a status timestamp contribute no rows below, so they are excluded from the
-  # merge itself; the remaining rows equal the full merge filtered to non-null timestamps.
-  ratingInfos = ratings[[c.noteIdKey, c.raterParticipantIdKey, c.createdAtMillisKey]].merge(
-    statusTimes[~pd.isna(statusTimes[c.timestampMillisOfNoteMostRecentNonNMRLabelKey])],
-    how="inner",
-  )
-  logger.info(f"  Total ratings on notes with status: {len(ratingInfos)}")
-  ratingInfos = ratingInfos[
-    ratingInfos[c.createdAtMillisKey] > ratingInfos[c.timestampMillisOfNoteMostRecentNonNMRLabelKey]
-  ]
+  statusNoteIds = statusTimes[c.noteIdKey]
+  statusTimestamps = statusTimes[c.timestampMillisOfNoteMostRecentNonNMRLabelKey]
+  if (
+    ratings.columns.is_unique
+    and statusTimes.columns.is_unique
+    and c.timestampMillisOfNoteMostRecentNonNMRLabelKey not in ratings.columns
+    and statusNoteIds.is_unique
+    and statusNoteIds.dtype == np.int64
+    and ratings[c.noteIdKey].dtype == np.int64
+    and ratings[c.createdAtMillisKey].dtype == np.int64
+    and (statusTimestamps.dtype == np.float64 or statusTimestamps.dtype == np.int64)
+  ):
+    # Look up the status timestamp of each rating's note by position and keep the rater of
+    # every rating created after it; this selects the same ratings as the merge below.
+    positions = pd.Index(statusNoteIds.to_numpy()).get_indexer(ratings[c.noteIdKey].to_numpy())
+    ratingTimestamps = statusTimestamps.to_numpy()[positions]
+    hasStatus = (positions >= 0) & ~pd.isna(ratingTimestamps)
+    del positions
+    logger.info(f"  Total ratings on notes with status: {int(hasStatus.sum())}")
+    afterStatus = hasStatus & (ratings[c.createdAtMillisKey].to_numpy() > ratingTimestamps)
+    del hasStatus, ratingTimestamps
+    ratingInfos = ratings[c.raterParticipantIdKey].iloc[np.flatnonzero(afterStatus)].to_frame()
+    del afterStatus
+  else:
+    # Notes without a status timestamp contribute no rows below, so they are excluded from the
+    # merge itself; the remaining rows equal the full merge filtered to non-null timestamps.
+    ratingInfos = ratings[[c.noteIdKey, c.raterParticipantIdKey, c.createdAtMillisKey]].merge(
+      statusTimes[~pd.isna(statusTimes[c.timestampMillisOfNoteMostRecentNonNMRLabelKey])],
+      how="inner",
+    )
+    logger.info(f"  Total ratings on notes with status: {len(ratingInfos)}")
+    ratingInfos = ratingInfos[
+      ratingInfos[c.createdAtMillisKey]
+      > ratingInfos[c.timestampMillisOfNoteMostRecentNonNMRLabelKey]
+    ]
   logger.info(f"  Total ratings after status: {len(ratingInfos)}")
   ratingInfos[c.ratedAfterDecision] = 1
   ratedAfterDecision = (

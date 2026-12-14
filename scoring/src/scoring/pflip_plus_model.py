@@ -156,6 +156,18 @@ def _merge_ratings_on_note(
   one column at a time, so the full ratings frame is never duplicated.
   """
   rowPos = "_rowPos"
+  ratingNoteIds = ratings[c.noteIdKey]
+  keys = noteIds[c.noteIdKey]
+  if (
+    isinstance(ratingNoteIds.dtype, np.dtype)
+    and ratingNoteIds.dtype == np.int64
+    and keys.dtype == ratingNoteIds.dtype
+    and keys.is_unique
+  ):
+    # With unique keys an inner merge keeps exactly the matching left rows in left order.
+    positions = np.flatnonzero(ratingNoteIds.isin(keys).to_numpy())
+    columns = [ratings[col].iloc[positions].reset_index(drop=True) for col in cols]
+    return pd.concat(columns, axis=1)
   merged = (
     ratings[[c.noteIdKey]]
     .assign(**{rowPos: np.arange(len(ratings))})
@@ -169,6 +181,37 @@ def _merge_ratings_on_note(
     for col in cols
   ]
   return pd.concat(columns, axis=1)
+
+
+def _left_merge_rater_factors(ratings: pd.DataFrame, raterFactors: pd.DataFrame) -> pd.DataFrame:
+  """Return ratings.merge(raterFactors, how="left"), where raterFactors has unique rater IDs.
+
+  When the inputs are plain int64 keys and float64 factors the factor column is looked up
+  by rater ID and appended to ratings in place.
+  """
+  raterIds = ratings[c.raterParticipantIdKey]
+  if (
+    list(raterFactors.columns) == [c.raterParticipantIdKey, _RATER_FACTOR]
+    and len(raterFactors) > 0
+    and _RATER_FACTOR not in ratings.columns
+    and isinstance(raterIds.dtype, np.dtype)
+    and raterIds.dtype == np.int64
+    and raterFactors[c.raterParticipantIdKey].dtype == raterIds.dtype
+    and isinstance(raterFactors[_RATER_FACTOR].dtype, np.dtype)
+    and raterFactors[_RATER_FACTOR].dtype == np.float64
+    and raterFactors[c.raterParticipantIdKey].is_unique
+    and isinstance(ratings.index, pd.RangeIndex)
+    and ratings.index.start == 0
+    and ratings.index.step == 1
+  ):
+    positions = pd.Index(raterFactors[c.raterParticipantIdKey].to_numpy()).get_indexer(
+      raterIds.to_numpy()
+    )
+    factors = raterFactors[_RATER_FACTOR].to_numpy().take(positions)
+    factors[positions == -1] = np.nan
+    ratings[_RATER_FACTOR] = factors
+    return ratings
+  return ratings.merge(raterFactors, how="left")
 
 
 def _set_to_list(series: pd.Series) -> List:
@@ -495,7 +538,7 @@ class PFlipPlusModel(object):
       ratings: pd.DataFrame containing all ratings used in scoring
       scoredNotes: pd.DataFrame specifying which notes are actually being scored
     """
-    return ratings.merge(scoredNotes[[c.noteIdKey]])
+    return _merge_ratings_on_note(ratings, scoredNotes[[c.noteIdKey]], list(ratings.columns))
 
   def _prepare_peer_ratings(
     self, ratings: pd.DataFrame, notes: pd.DataFrame, scoredNotes: pd.DataFrame
@@ -1163,10 +1206,18 @@ class PFlipPlusModel(object):
         )
       # Prune to notes that have ratings (ratings may have been reduced by upstream filtering
       # such as --pct pruning or Post Selection Similarity, leaving some notes without ratings)
-      noteIdsWithRatings = set(
-        ratings[[c.noteIdKey]].merge(scoredNotes[[c.noteIdKey]])[c.noteIdKey]
-      )
-      scoredNotes = scoredNotes[scoredNotes[c.noteIdKey].isin(noteIdsWithRatings)]
+      if (
+        isinstance(ratings[c.noteIdKey].dtype, np.dtype)
+        and ratings[c.noteIdKey].dtype == np.int64
+        and scoredNotes[c.noteIdKey].dtype == ratings[c.noteIdKey].dtype
+      ):
+        # Membership in the rating noteIds selects the same notes as the merged noteId set.
+        scoredNotes = scoredNotes[scoredNotes[c.noteIdKey].isin(ratings[c.noteIdKey])]
+      else:
+        noteIdsWithRatings = set(
+          ratings[[c.noteIdKey]].merge(scoredNotes[[c.noteIdKey]])[c.noteIdKey]
+        )
+        scoredNotes = scoredNotes[scoredNotes[c.noteIdKey].isin(noteIdsWithRatings)]
       if explicitScoringCutoff is not None:
         # Use the caller-supplied per-note cutoff timestamps; skip the stabilization-derived cutoff.
         scoringCutoff = explicitScoringCutoff[
@@ -1181,7 +1232,9 @@ class PFlipPlusModel(object):
         # Compute scoring cutoffs based on when the note entered and left stabilization
         scoringCutoff = self._compute_scoring_cutoff(
           noteStatusHistory.merge(scoredNotes[[c.noteIdKey]]),
-          ratings[[c.noteIdKey, c.createdAtMillisKey]].merge(scoredNotes[[c.noteIdKey]]),
+          _merge_ratings_on_note(
+            ratings, scoredNotes[[c.noteIdKey]], [c.noteIdKey, c.createdAtMillisKey]
+          ),
           cutoff,
         )
       if prepareForTraining:
@@ -1200,7 +1253,8 @@ class PFlipPlusModel(object):
         if len(labels) != len(labelsWithScoringCutoff):
           missingCutoffLabels = labels[~labels[c.noteIdKey].isin(scoringCutoff[c.noteIdKey])]
           missingCutoffRatingCounts = (
-            ratings[[c.noteIdKey]][ratings[c.noteIdKey].isin(missingCutoffLabels[c.noteIdKey])]
+            ratings[c.noteIdKey][ratings[c.noteIdKey].isin(missingCutoffLabels[c.noteIdKey])]
+            .to_frame()
             .groupby(c.noteIdKey)
             .size()
           )
@@ -1248,7 +1302,7 @@ class PFlipPlusModel(object):
     # Associate rater factors
     raterFactors = self._compute_rater_factors(prescoringRaterModelOutput)
     assert len(raterFactors) == raterFactors[c.raterParticipantIdKey].nunique()
-    ratings = ratings.merge(raterFactors, how="left")
+    ratings = _left_merge_rater_factors(ratings, raterFactors)
     # Generate rating datasets for self, peer misleading and peer non-misleading notes
     localRatings = self._prepare_local_ratings(ratings, scoredNotes[[c.noteIdKey]])
     peerRatings = self._prepare_peer_ratings(
@@ -1851,7 +1905,7 @@ class PFlipPlusModel(object):
       )
       noteInfo = self._prepare_note_info(
         notes.merge(noteBatch),
-        ratings.merge(noteBatch),
+        _merge_ratings_on_note(ratings, noteBatch, list(ratings.columns)),
         noteStatusHistory.merge(noteBatch),
         prescoringRaterModelOutput,
         prepareForTraining=False,
@@ -1941,7 +1995,7 @@ class PFlipPlusModel(object):
       # CRH/stabilization notes get a prediction (not just locked ones).
       noteInfo = self._prepare_note_info(
         notes.merge(noteBatch),
-        ratings.merge(noteBatch),
+        _merge_ratings_on_note(ratings, noteBatch, list(ratings.columns)),
         nshBatch,
         prescoringRaterModelOutput,
         prepareForTraining=False,
@@ -2032,7 +2086,7 @@ class PFlipPlusModel(object):
       nshBatch = noteStatusHistory.merge(noteBatch)
       noteInfo = self._prepare_note_info(
         notes.merge(noteBatch),
-        ratings.merge(noteBatch),
+        _merge_ratings_on_note(ratings, noteBatch, list(ratings.columns)),
         nshBatch,
         prescoringRaterModelOutput,
         prepareForTraining=False,

@@ -165,7 +165,11 @@ class MatrixFactorization:
       noteData[c.raterParticipantIdKey]
     )
     assert (noteIndexes >= 0).all() and (raterIndexes >= 0).all(), "ratings must match id maps"
-    columns = {col: noteData[col].array for col in noteData.columns}
+    # Passing each column with its dtype keeps the dtypes of noteData without copying values.
+    columns = {
+      col: pd.Series(noteData[col].array, dtype=noteData[col].dtype, copy=False)
+      for col in noteData.columns
+    }
     columns[Constants.noteIndexKey] = noteIndexes.astype(np.int64, copy=False)
     columns[Constants.raterIndexKey] = raterIndexes.astype(np.int64, copy=False)
     ratingFeaturesAndLabels = pd.DataFrame(columns, copy=False)
