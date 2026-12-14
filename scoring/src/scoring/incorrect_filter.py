@@ -33,7 +33,10 @@ def get_user_incorrect_ratio(ratings: pd.DataFrame) -> pd.DataFrame:
     to assign "incorrect" tag
   """
   # Filter down to just ratings with some nh tags used.
-  nhTagRatings = ratings.loc[_has_not_helpful_tag(ratings)]
+  # Only the columns aggregated below are materialized for the tagged rows.
+  nhTagRatings = ratings[
+    [c.raterParticipantIdKey, c.noteIdKey, c.notHelpfulIncorrectTagKey]
+  ].loc[_has_not_helpful_tag(ratings)]
 
   user_incorrect = (
     (
@@ -156,7 +159,10 @@ def get_incorrect_aggregates_final_scoring(
     distance between the rater and the note and ratios based on the adjusted weight totals.
   """
   # consider only ratings with some NH tag
-  notHelpfulTaggedRatings = ratings.loc[_has_not_helpful_tag(ratings)]
+  # Only the columns merged below are materialized for the tagged rows.
+  notHelpfulTaggedRatings = ratings[
+    [c.raterParticipantIdKey, c.noteIdKey, c.notHelpfulIncorrectTagKey]
+  ].loc[_has_not_helpful_tag(ratings)]
 
   # join user totals, note factors, and rater factors with each rating
   ratings_w_user_totals = (

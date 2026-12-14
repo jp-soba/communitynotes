@@ -10,11 +10,13 @@ import copy
 import gc
 import io
 from itertools import chain
+import json
 import logging
 import multiprocessing
 from multiprocessing import shared_memory  # type: ignore
 import os
 import resource
+import shutil
 import sys
 import tempfile
 import time
@@ -471,8 +473,8 @@ def _run_scorer_parallelizable(
     raise ValueError(f"Unknown scoringArgs type: {type(scoringArgs)}")
   scorerEndTime = time.perf_counter()
   if runParallel:
-    # Workers are reused across scorers, so peak RSS is the max over every scorer this
-    # worker has run so far; current RSS shows what is retained between scorers.
+    # Peak RSS is the max over every scorer this worker process has run so far (one scorer
+    # where the pool starts a process per task); current RSS shows what is still held.
     logger.info(
       f"{scorer.get_name()} finished in {(scorerEndTime - scorerStartTime) / 60:.1f} mins. "
       f"Worker pid {os.getpid()} RSS: {_current_rss_gb():.1f} GB current, {_peak_rss_gb():.1f} GB peak."
@@ -563,6 +565,85 @@ def save_df_to_memory_mapped_file(df: pd.DataFrame, path: str) -> c.MemoryMapped
   return c.MemoryMappedDataframeInfo(path=path)
 
 
+def save_sorted_df_to_memory_mapped_file(
+  df: pd.DataFrame, columns: List[str], sortKeys: List[str], path: str
+) -> c.MemoryMappedDataframeInfo:
+  """
+  Writes the file save_df_to_memory_mapped_file writes for
+  keep_columns(df, columns).sort_values(sortKeys, ascending=True), converting one record batch
+  of rows at a time so the sorted frame is never held in memory.
+
+  Frames whose Arrow types depend on the values (object columns or index) take the
+  save_df_to_memory_mapped_file path on the materialized sorted frame.
+  """
+  columns = [col for col in columns if col in df]
+  numRows = len(df)
+  streamable = (
+    numRows > 0
+    and len(sortKeys) >= 2
+    and df.columns.is_unique
+    and df.index.nlevels == 1
+    and df.index.dtype.kind in "iu"
+    and all(key in columns for key in sortKeys)
+    and all(df[col].dtype != object for col in columns)
+  )
+  if not streamable:
+    return save_df_to_memory_mapped_file(
+      df[columns].sort_values(sortKeys, ascending=True), path
+    )
+
+  # Row positions in sorted order. The multi-key sort_values is a stable lexsort, so any stable
+  # sort over the same keys yields the same permutation.
+  if all(df[key].dtype == np.bool_ for key in sortKeys):
+    order = np.lexsort([df[key].to_numpy() for key in reversed(sortKeys)])
+  else:
+    order = (
+      df[sortKeys].reset_index(drop=True).sort_values(sortKeys, ascending=True).index.to_numpy()
+    )
+  # sort_values returns a copy with the index untouched when the rows are already in order, and
+  # takes the index by position otherwise.
+  if bool((order[1:] > order[:-1]).all()):
+    sortedIndex = df.index
+  else:
+    sortedIndex = df.index.take(order)
+
+  # Zero-row frame with the dtypes, column labels and index type of the sorted frame.
+  template = df.iloc[:0][columns]
+  template.index = sortedIndex[:0]
+  templateTable = pa.Table.from_pandas(template)
+  schema = _arrow_schema_after_parquet_round_trip(templateTable)
+  if isinstance(sortedIndex, pd.RangeIndex):
+    # A RangeIndex is stored as schema metadata only; describe the full range.
+    metadata = dict(schema.metadata)
+    pandasMetadata = json.loads(metadata[b"pandas"])
+    for descriptor in pandasMetadata["index_columns"]:
+      if isinstance(descriptor, dict) and descriptor.get("kind") == "range":
+        descriptor["start"] = int(sortedIndex.start)
+        descriptor["stop"] = int(sortedIndex.stop)
+        descriptor["step"] = int(sortedIndex.step)
+    metadata[b"pandas"] = json.dumps(pandasMetadata).encode("utf8")
+    schema = schema.with_metadata(metadata)
+
+  columnValues = [
+    df[col].array if isinstance(df[col].dtype, pd.api.extensions.ExtensionDtype)
+    else df[col].to_numpy()
+    for col in columns
+  ]
+  with pa.OSFile(path, "wb") as sink, pa.ipc.new_file(sink, schema) as writer:
+    for start in range(0, numRows, _MEMORY_MAPPED_ROWS_PER_BATCH):
+      stop = min(start + _MEMORY_MAPPED_ROWS_PER_BATCH, numRows)
+      positions = order[start:stop]
+      chunk = pd.DataFrame({i: values.take(positions) for i, values in enumerate(columnValues)})
+      chunk.columns = template.columns
+      chunk.index = sortedIndex[start:stop]
+      table = pa.Table.from_pandas(chunk).cast(schema).combine_chunks()
+      for batch in table.to_batches():
+        writer.write_batch(batch)
+      del chunk, table
+  logger.info(f"Wrote memory-mapped worker input {path}: {os.path.getsize(path) / 2**30:.2f} GB")
+  return c.MemoryMappedDataframeInfo(path=path)
+
+
 def get_df_from_memory_mapped_file(
   memoryMappedDfInfo: c.MemoryMappedDataframeInfo,
 ) -> pd.DataFrame:
@@ -598,6 +679,52 @@ def _worker_input_mmap_dir(args) -> Iterator[Optional[str]]:
     yield mmapDir
 
 
+def _spill_df_to_disk(args, df: pd.DataFrame) -> Optional[str]:
+  """
+  Pickles df to a file under --workerInputMmapDir and returns its path, so the caller can drop
+  the frame while worker processes run and restore it with _restore_spilled_df. Returns None
+  (nothing written) when the directory is unset, is RAM backed, lacks room for the pickle plus
+  the memory-mapped worker inputs, or cannot be written to.
+  """
+  parentDir = getattr(args, "workerInputMmapDir", None)
+  if not parentDir:
+    return None
+  parentDir = os.path.abspath(parentDir)
+  realDir = os.path.realpath(parentDir)
+  if any(realDir == d or realDir.startswith(d + os.sep) for d in ("/dev/shm", "/run/shm")):
+    return None
+  dfBytes = int(df.memory_usage(index=True, deep=False).sum())
+  try:
+    freeBytes = shutil.disk_usage(parentDir).free
+  except OSError:
+    return None
+  if freeBytes < 2.5 * dfBytes:
+    logger.info(f"Not spilling {dfBytes / 2**30:.1f} GB frame: insufficient space in {parentDir}")
+    return None
+  try:
+    fd, path = tempfile.mkstemp(prefix="scoring_spill_", suffix=".pkl", dir=parentDir)
+  except OSError:
+    return None
+  os.close(fd)
+  try:
+    df.to_pickle(path, compression=None)
+  except BaseException as e:
+    if os.path.exists(path):
+      os.remove(path)
+    if isinstance(e, OSError):
+      # The frame is still in memory, so a failed write only means it is not released.
+      logger.info(f"Not spilling frame: writing {path} failed ({e})")
+      return None
+    raise
+  logger.info(f"Spilled frame to {path}: {os.path.getsize(path) / 2**30:.2f} GB")
+  return path
+
+
+def _restore_spilled_df(path: str) -> pd.DataFrame:
+  """Returns the frame written by _spill_df_to_disk (same values, dtypes, index and row order)."""
+  return pd.read_pickle(path, compression=None)
+
+
 def _save_dfs_to_shared_memory(
   scoringArgs: ScoringArgs,
   mmapDir: Optional[str] = None,
@@ -619,8 +746,7 @@ def _save_dfs_to_shared_memory(
   # to remove ratings from high volume users without having to make a copy.
   # Prune columns before sorting so the sort copies only the kept columns; the multi-key sort is
   # stable, so row order is identical either way.
-  sortedRatings = keep_columns(
-    scoringArgs.ratings,
+  ratingsColumns = (
     [
       c.noteIdKey,
       c.raterParticipantIdKey,
@@ -632,10 +758,21 @@ def _save_dfs_to_shared_memory(
       c.ratingSourceBucketedKey,
     ]
     + c.notHelpfulTagsTSVOrder
-    + c.helpfulTagsTSVOrder,
-  ).sort_values([c.highVolumeRaterKey, c.correlatedRaterKey], ascending=True)
-  ratings = save("ratings", sortedRatings)
-  del sortedRatings
+    + c.helpfulTagsTSVOrder
+  )
+  ratingsSortKeys = [c.highVolumeRaterKey, c.correlatedRaterKey]
+  ratings: c.WorkerDataframeInfo
+  if mmapDir is not None:
+    ratings = save_sorted_df_to_memory_mapped_file(
+      scoringArgs.ratings, ratingsColumns, ratingsSortKeys, os.path.join(mmapDir, "ratings.arrow")
+    )
+  else:
+    sortedRatings = keep_columns(scoringArgs.ratings, ratingsColumns).sort_values(
+      ratingsSortKeys, ascending=True
+    )
+    ratings = save("ratings", sortedRatings)
+    del sortedRatings
+  gc.collect()
   noteStatusHistory = save("noteStatusHistory", scoringArgs.noteStatusHistory)
   userEnrollment = save("userEnrollment", scoringArgs.userEnrollment)
 
@@ -702,15 +839,20 @@ def _run_scorers(
     except ImportError:
       pass
 
+    # Each scorer runs in a fresh worker process, so everything a scorer allocated goes back to
+    # the OS when it finishes rather than staying resident in a reused worker.
+    poolKwargs = {"max_tasks_per_child": 1} if sys.version_info >= (3, 11) else {}
     with _worker_input_mmap_dir(args) as mmapDir, concurrent.futures.ProcessPoolExecutor(
       mp_context=multiprocessing.get_context("forkserver"),
       max_workers=maxWorkers,
+      **poolKwargs,
     ) as executor:
       shms, scoringArgsSharedMemory = _save_dfs_to_shared_memory(scoringArgs, mmapDir)
       logger.info(f"Starting parallel scorer execution with {len(scorers)} scorers.")
       # Pass mostly-empty scoringArgs: the data is too large to be copied in-memory to
       # each process, so must be re-loaded from disk by every scorer's dataLoader.
       scoringArgs.remove_large_args_for_multiprocessing()
+      gc.collect()
       futures = [
         executor.submit(
           _run_scorer_in_parallel,
@@ -1343,7 +1485,7 @@ def _compute_past_n_days_rating_counts(
   """Helper function to compute the number of ratings made in the past n days."""
   cutoff = ratings[c.createdAtMillisKey].max() - (1000 * 60 * 60 * 24 * nDays)
   return (
-    ratings[ratings[c.createdAtMillisKey] > cutoff]
+    ratings[[c.raterParticipantIdKey]][ratings[c.createdAtMillisKey] > cutoff]
     .groupby(c.raterParticipantIdKey)
     .size()
     .to_frame(countColumn)
@@ -1604,6 +1746,25 @@ def _validate_contributor_scoring_output(
   return helpfulnessScores
 
 
+def _default_prescoring_workers() -> int:
+  """Returns the worker count used by prescoring when the caller does not specify one.
+
+  Each worker holds private filtered copies of the ratings for the scorer it is running, and
+  several prescorers fit a model over nearly all ratings, so scorers run one at a time on hosts
+  with less than 48GiB of physical memory and two at a time below 96GiB.  Results do not depend
+  on the worker count.
+  """
+  try:
+    physicalGiB = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1024**3)
+  except (ValueError, OSError, AttributeError):
+    return 6
+  if physicalGiB < 48:
+    return 1
+  if physicalGiB < 96:
+    return 2
+  return 6
+
+
 def run_rater_clustering(notes: pd.DataFrame, ratings: pd.DataFrame) -> pd.DataFrame:
   with c.time_block("Compute Post Selection Similarity"):
     pss = PostSelectionSimilarity(notes, ratings)
@@ -1666,6 +1827,7 @@ def run_prescoring(
       selection similarity filtering derives its copy. A frame passed directly as an argument
       stays referenced by the caller's frame until this function returns.
   """
+  ratingsOwned = ratingsHandoff is not None
   if ratingsHandoff is not None:
     assert ratings is None, "Pass ratings either directly or via ratingsHandoff, not both."
     ratings = ratingsHandoff.pop()
@@ -1696,7 +1858,14 @@ def run_prescoring(
   )
   with c.time_block("Filter ratings by Post Selection Similarity"):
     logger.info(f"Post Selection Similarity Prescoring: begin with {len(ratings)} ratings.")
-    ratings = apply_post_selection_similarity(notes, ratings, postSelectionSimilarityValues)
+    filteredRatings = apply_post_selection_similarity(
+      notes, ratings, postSelectionSimilarityValues, consumeRatings=ratingsOwned
+    )
+    # A frame the caller may still reference has to remain the object modified in place below,
+    # so only a frame held by this function alone may be swapped for a copy read back from disk.
+    ratingsSpillable = ratingsOwned or filteredRatings is not ratings
+    ratings = filteredRatings
+    del filteredRatings
     logger.info(f"Post Selection Similarity Prescoring: {len(ratings)} ratings remaining.")
   logger.info(
     f"ratings summary after PSS: {get_df_fingerprint(ratings, [c.noteIdKey, c.raterParticipantIdKey])}"
@@ -1721,30 +1890,45 @@ def run_prescoring(
     logger.info(get_df_info(ratings, "ratings"))
     logger.info(get_df_info(noteStatusHistory, "noteStatusHistory"))
     logger.info(get_df_info(userEnrollment, "userEnrollment"))
-  prescoringModelResultsFromAllScorers = _run_scorers(
-    args,
-    scorers=list(chain(*scorers.values())),
-    scoringArgs=PrescoringArgs(
-      noteTopics=noteTopics,
-      ratings=ratings,
-      noteStatusHistory=noteStatusHistory,
-      userEnrollment=userEnrollment,
-    ),
-    runParallel=runParallel,
-    dataLoader=dataLoader,
-    # Restrict parallelism to 6 processes.  Memory usage scales linearly with the number of
-    # processes and 6 is enough that the limiting factor continues to be the longest running
-    # scorer (i.e. we would not finish faster with >6 worker processes.)
-    maxWorkers=maxWorkers or 6,
+  prescoringArgs = PrescoringArgs(
+    noteTopics=noteTopics,
+    ratings=ratings,
+    noteStatusHistory=noteStatusHistory,
+    userEnrollment=userEnrollment,
   )
-  (
-    prescoringNoteModelOutput,
-    prescoringRaterModelOutput,
-    prescoringMetaOutput,
-  ) = combine_prescorer_scorer_results(prescoringModelResultsFromAllScorers)
-  del prescoringModelResultsFromAllScorers
-  del scorers
-  gc.collect()
+  # With parallel scorers the workers read ratings from their own input files, so the frame is
+  # written to disk and released here (the remaining reference, held by prescoringArgs, is
+  # cleared by _run_scorers once worker inputs are saved) and read back after the workers exit.
+  ratingsSpillPath = (
+    _spill_df_to_disk(args, ratings) if runParallel and ratingsSpillable else None
+  )
+  if ratingsSpillPath is not None:
+    del ratings
+  try:
+    prescoringModelResultsFromAllScorers = _run_scorers(
+      args,
+      scorers=list(chain(*scorers.values())),
+      scoringArgs=prescoringArgs,
+      runParallel=runParallel,
+      dataLoader=dataLoader,
+      # Memory usage scales linearly with the number of worker processes.
+      maxWorkers=maxWorkers or _default_prescoring_workers(),
+    )
+    del prescoringArgs
+    (
+      prescoringNoteModelOutput,
+      prescoringRaterModelOutput,
+      prescoringMetaOutput,
+    ) = combine_prescorer_scorer_results(prescoringModelResultsFromAllScorers)
+    del prescoringModelResultsFromAllScorers
+    del scorers
+    gc.collect()
+    if ratingsSpillPath is not None:
+      with c.time_block("Restoring ratings released during parallel prescoring"):
+        ratings = _restore_spilled_df(ratingsSpillPath)
+  finally:
+    if ratingsSpillPath is not None and os.path.exists(ratingsSpillPath):
+      os.remove(ratingsSpillPath)
 
   if runParallel:
     logger.info("Aligning participant ID dtypes after parallel prescoring.")
@@ -1802,17 +1986,24 @@ def run_prescoring(
     crnhNoteIds = select_crnh_notes_for_empirical_prior(noteStatusHistory)
     priorNotes = priorNotes[priorNotes[c.noteIdKey].isin(crnhNoteIds)]
     logger.info(f"CRNH notes (excluding ScoringDriftGuard) in lookback window {len(priorNotes)}")
-    priorRatings = ratings[ratings[c.noteIdKey].isin(priorNotes[c.noteIdKey])]
+    # Rating counts need only the two id columns, so the row filter over all columns is applied
+    # once, with the lookback and rating count conditions combined.
+    priorNoteMask = ratings[c.noteIdKey].isin(priorNotes[c.noteIdKey])
     ratingCounts = (
-      priorRatings[[c.noteIdKey, c.raterParticipantIdKey]].groupby(c.noteIdKey).agg("count")
+      ratings[[c.noteIdKey, c.raterParticipantIdKey]][priorNoteMask]
+      .groupby(c.noteIdKey)
+      .agg("count")
     )
     logger.info(f"total num notes {ratingCounts.shape[0]}")
     ratingCounts = ratingCounts.loc[
       (ratingCounts[c.raterParticipantIdKey] > 20) & (ratingCounts[c.raterParticipantIdKey] < 100)
     ]
     logger.info(f"notes w correct num ratings {ratingCounts.shape[0]}")
-    logger.info(f"num ratings before merge {priorRatings.shape[0]}")
-    priorRatings = priorRatings.loc[priorRatings[c.noteIdKey].isin(ratingCounts.index.values)]
+    logger.info(f"num ratings before merge {int(priorNoteMask.sum())}")
+    priorRatings = ratings.loc[
+      priorNoteMask & ratings[c.noteIdKey].isin(ratingCounts.index.values)
+    ]
+    del priorNoteMask
     logger.info(f"preprocessing {priorRatings.shape[0]} ratings")
     priorNotes, priorRatings, _ = preprocess_data(priorNotes, priorRatings, noteStatusHistory)
     corePrescoringRaterModelOutput = prescoringRaterModelOutput[
@@ -1908,7 +2099,8 @@ def run_contributor_scoring(
   userEnrollment: pd.DataFrame,
   strictColumns: bool = True,
 ) -> pd.DataFrame:
-  ratings[c.raterParticipantIdKey] = ratings[c.raterParticipantIdKey].astype(str)
+  ratings[c.raterParticipantIdKey] = _participant_ids_to_str(ratings[c.raterParticipantIdKey])
+  gc.collect()
   prescoringRaterModelOutput[c.raterParticipantIdKey] = prescoringRaterModelOutput[
     c.raterParticipantIdKey
   ].astype(str)
@@ -1946,6 +2138,62 @@ def run_contributor_scoring(
   return helpfulnessScores
 
 
+def _participant_ids_to_str(ids: pd.Series) -> pd.Series:
+  """Returns the equivalent of ids.astype(str).
+
+  Integer IDs are converted once per distinct ID and expanded back through factorization codes,
+  which avoids materializing one Python object per row.  Other dtypes use astype directly.
+  """
+  if not (isinstance(ids.dtype, np.dtype) and ids.dtype.kind in "iu"):
+    return ids.astype(str)
+  codes, uniques = pd.factorize(ids.to_numpy())
+  uniqueStrs = pd.Series(uniques).astype(str)
+  if isinstance(uniqueStrs.dtype, np.dtype):
+    values = uniqueStrs.to_numpy()[codes]
+  else:
+    values = uniqueStrs.array.take(codes)
+  return pd.Series(values, index=ids.index, name=ids.name, dtype=uniqueStrs.dtype, copy=False)
+
+
+def _default_final_scoring_workers(scoringAllNotes: bool) -> int:
+  """Returns the worker count used by final scoring when the caller does not specify one.
+
+  Every worker holds private filtered copies of its inputs and the scorers covering nearly all
+  ratings need most of a 32GiB host on their own, so scorers run one at a time on hosts with less
+  than 48GiB of physical memory.  Results do not depend on the worker count.
+  """
+  try:
+    physicalGiB = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1024**3)
+  except (ValueError, OSError, AttributeError):
+    physicalGiB = None
+  if physicalGiB is not None and physicalGiB < 48:
+    return 1
+  return 4 if scoringAllNotes else 6
+
+
+def _filter_rows_consuming_source(df: pd.DataFrame, mask: pd.Series) -> pd.DataFrame:
+  """Returns the equivalent of df[mask] for a frame that has no other owner.
+
+  Columns are filtered one at a time and removed from df as they are processed, so the source
+  and the result are never both fully resident.  The result has the same rows, index, column
+  order and dtypes as df[mask]; df itself is returned when every row is kept, and is left
+  without columns otherwise.
+  """
+  keep = mask.to_numpy(dtype=bool)
+  if keep.all():
+    return df
+  filteredIndex = df.index[keep]
+  filteredCols = {}
+  for col in list(df.columns):
+    column = df.pop(col)
+    # The explicit dtype keeps object columns from going through type inference.
+    filteredCols[col] = pd.Series(
+      column.array[keep], index=filteredIndex, name=col, dtype=column.dtype, copy=False
+    )
+    del column
+  return pd.DataFrame(filteredCols, index=filteredIndex, copy=False)
+
+
 def determine_which_notes_to_rescore(
   noteStatusHistory: pd.DataFrame,
   previousRatingCutoffTimestampMillis: Optional[int] = None,
@@ -1972,7 +2220,9 @@ def determine_which_notes_to_rescore(
       ratings is not None
     ), "ratings required when precomputedNotesWithNewRatings is not provided"
     notesWithNewRatings = set(
-      ratings.loc[ratings[c.createdAtMillisKey] > previousRatingCutoffTimestampMillis, c.noteIdKey]
+      ratings[c.noteIdKey][ratings[c.createdAtMillisKey] > previousRatingCutoffTimestampMillis]
+      .unique()
+      .tolist()
     )
     logger.info(
       f"1. Num notes with new ratings since last scoring run (ts: {previousRatingCutoffTimestampMillis}): {len(notesWithNewRatings)}"
@@ -2195,6 +2445,7 @@ def run_final_note_scoring(
       derives its filtered copy. A frame passed directly as an argument stays referenced by the
       caller's frame until this function returns.
   """
+  ratingsOwned = ratingsHandoff is not None
   if ratingsHandoff is not None:
     assert ratings is None, "Pass ratings either directly or via ratingsHandoff, not both."
     ratings = ratingsHandoff.pop()
@@ -2264,7 +2515,14 @@ def run_final_note_scoring(
     assert len(pflipAdjacentNoteIds) == pflipAdjacentNoteIds[c.noteIdKey].nunique()
     # Prune notes and ratings to adjacent notes
     pflipNotes = notes.merge(pflipAdjacentNoteIds)
-    pflipRatings = ratings.merge(pflipAdjacentNoteIds)
+    if ratings[c.noteIdKey].dtype == pflipAdjacentNoteIds[c.noteIdKey].dtype:
+      # pflipAdjacentNoteIds is unique, so a row filter yields the same rows in the same order
+      # as the inner merge without building join indexers over all ratings.
+      pflipRatings = ratings[
+        ratings[c.noteIdKey].isin(pflipAdjacentNoteIds[c.noteIdKey])
+      ].reset_index(drop=True)
+    else:
+      pflipRatings = ratings.merge(pflipAdjacentNoteIds)
     pflipNoteStatusHistory = noteStatusHistory.merge(pflipAdjacentNoteIds)
     # Apply preprocessing updates
     pflipNotes, pflipRatings, pflipNoteStatusHistory = preprocess_data(
@@ -2425,7 +2683,12 @@ def run_final_note_scoring(
 
       # Filter all datasets to only contain notes which need to be scored.
       notes = notes[notes[c.noteIdKey].isin(notesToRescoreSet)]
-      ratings = ratings[ratings[c.noteIdKey].isin(notesToRescoreSet)]
+      if ratingsOwned and ratings.columns.is_unique:
+        ratings = _filter_rows_consuming_source(
+          ratings, ratings[c.noteIdKey].isin(notesToRescoreSet)
+        )
+      else:
+        ratings = ratings[ratings[c.noteIdKey].isin(notesToRescoreSet)]
       noteStatusHistory = noteStatusHistory[noteStatusHistory[c.noteIdKey].isin(notesToRescoreSet)]
       prescoringNoteModelOutput = prescoringNoteModelOutput[
         prescoringNoteModelOutput[c.noteIdKey].isin(notesToRescoreSet)
@@ -2470,6 +2733,7 @@ def run_final_note_scoring(
       notes,
       ratings,
       get_rater_clustering_values(prescoringRaterModelOutput),
+      consumeRatings=ratingsOwned,
     )
     logger.info(f"Post Selection Similarity Final Scoring: {len(ratings)} ratings remaining.")
 
@@ -2482,7 +2746,7 @@ def run_final_note_scoring(
   # processes and 6 is enough that the limiting factor continues to be the longest running
   # scorer (i.e. we would not finish faster with >6 worker processes.).  Note that only
   # system tests run with full scale data and previousScoredNotes=None.
-  maxWorkers = maxWorkers or (4 if previousScoredNotes is None else 6)
+  maxWorkers = maxWorkers or _default_final_scoring_workers(previousScoredNotes is None)
   logger.info(f"Number of concurrent scoring workers: {maxWorkers}")
 
   if runParallel:
@@ -2495,24 +2759,50 @@ def run_final_note_scoring(
       ]
     )
 
+  finalScoringArgs = FinalScoringArgs(
+    noteTopics.merge(notes[[c.noteIdKey]]),
+    ratings,
+    noteStatusHistory,
+    userEnrollment,
+    prescoringNoteModelOutput=prescoringNoteModelOutput,
+    prescoringRaterModelOutput=prescoringRaterModelOutput,
+    prescoringMetaOutput=prescoringMetaOutput,
+    empiricalTotals=empiricalTotals,
+    empiricalCurves=empiricalCurves,
+  )
+
+  # Note stats depend only on ratings and noteStatusHistory, neither of which is modified by the
+  # scorers.  When this function holds the only reference to ratings and the participant ID
+  # alignment after scoring leaves noteStatusHistory unchanged (integer IDs), compute the stats
+  # before the worker pool starts and keep just a zero-row stand-in for ratings, so that
+  # finalScoringArgs is the sole owner of the full frame while worker inputs are written and the
+  # frame is not resident in this process while workers run.
+  noteStatsCols = None
+  if (
+    ratingsOwned
+    and runParallel
+    and pd.api.types.is_integer_dtype(notes[c.noteAuthorParticipantIdKey].dtype)
+  ):
+    with c.time_block("Pre-scorers: Compute note stats"):
+      noteStatsCols = _compute_note_stats(ratings, noteStatusHistory)
+    ratings = pd.DataFrame(
+      {
+        c.raterParticipantIdKey: pd.Series(
+          [], dtype=ratings[c.raterParticipantIdKey].dtype, name=c.raterParticipantIdKey
+        )
+      }
+    )
+    gc.collect()
+
   modelResults = _run_scorers(
     args,
     scorers=list(chain(*scorers.values())),
-    scoringArgs=FinalScoringArgs(
-      noteTopics.merge(notes[[c.noteIdKey]]),
-      ratings,
-      noteStatusHistory,
-      userEnrollment,
-      prescoringNoteModelOutput=prescoringNoteModelOutput,
-      prescoringRaterModelOutput=prescoringRaterModelOutput,
-      prescoringMetaOutput=prescoringMetaOutput,
-      empiricalTotals=empiricalTotals,
-      empiricalCurves=empiricalCurves,
-    ),
+    scoringArgs=finalScoringArgs,
     runParallel=runParallel,
     dataLoader=dataLoader,
     maxWorkers=maxWorkers,
   )
+  del finalScoringArgs
 
   if runParallel:
     logger.info("Aligning participant ID dtypes after parallel final scoring.")
@@ -2553,6 +2843,7 @@ def run_final_note_scoring(
     strictColumns,
     checkFlips,
     enableNmrDueToMinStableCrhTime,
+    noteStatsCols=noteStatsCols,
   )
 
   # Concat final scoring results for newly-scored notes with the results for old notes not scores.
@@ -2608,9 +2899,14 @@ def post_note_scoring(
   strictColumns: bool = True,
   checkFlips: bool = True,
   enableNmrDueToMinStableCrhTime: bool = True,
+  noteStatsCols: Optional[Tuple[pd.DataFrame, pd.DataFrame]] = None,
 ):
   """
   Apply individual scoring models and obtained merged result.
+
+  Args:
+    noteStatsCols: optional precomputed output of _compute_note_stats for the same ratings and
+      noteStatusHistory; when set, ratings is not read.
   """
   postScoringStartTime = time.time()
   # Augment scoredNotes and auxiliaryNoteInfo with additional attributes for each note
@@ -2618,7 +2914,10 @@ def post_note_scoring(
   # of any particular model.
 
   with c.time_block("Post-scorers: Compute note stats"):
-    scoredNotesCols, auxiliaryNoteInfoCols = _compute_note_stats(ratings, noteStatusHistory)
+    if noteStatsCols is not None:
+      scoredNotesCols, auxiliaryNoteInfoCols = noteStatsCols
+    else:
+      scoredNotesCols, auxiliaryNoteInfoCols = _compute_note_stats(ratings, noteStatusHistory)
     scoredNotes = scoredNotes.merge(scoredNotesCols, on=c.noteIdKey)
     auxiliaryNoteInfo = auxiliaryNoteInfo.merge(auxiliaryNoteInfoCols, on=c.noteIdKey)
 

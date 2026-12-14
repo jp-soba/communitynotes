@@ -40,13 +40,15 @@ def build_dataset(
   raters = ratings[c.raterParticipantIdKey].drop_duplicates().sort_values().values
   raterIdToIndex = dict(zip(raters, np.arange(len(raters), dtype=np.int32)))
   # Generate tensors
-  noteTensor = torch.IntTensor(
-    [noteIdToIndex[noteId] for noteId in ratings[c.noteIdKey]], device=device
-  )
-  raterTensor = torch.IntTensor(
-    [raterIdToIndex[raterId] for raterId in ratings[c.raterParticipantIdKey]],
-    device=device,
-  )
+  # notes and raters are sorted and unique, so the position of each ID within them is its index.
+  noteTensor = torch.from_numpy(
+    np.searchsorted(np.asarray(notes), ratings[c.noteIdKey].to_numpy()).astype(np.int32)
+  ).to(device)
+  raterTensor = torch.from_numpy(
+    np.searchsorted(np.asarray(raters), ratings[c.raterParticipantIdKey].to_numpy()).astype(
+      np.int32
+    )
+  ).to(device)
   targetTensor = torch.tensor(targets, device=device, dtype=torch.float32)
 
   # Return MatrixFactorizationDataset

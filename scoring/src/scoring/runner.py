@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import subprocess
 import sys
 
 from . import constants as c
@@ -157,6 +158,18 @@ def parse_args():
   )
 
   parser.add_argument(
+    "--worker-input-mmap-dir",
+    default=None,
+    dest="workerInputMmapDir",
+    help=(
+      "Directory (on disk, not tmpfs) for the memory-mapped files that hand input data to "
+      "parallel scorer workers, so that all workers share one copy through the page cache. "
+      "Needs free disk space for an uncompressed copy of the ratings. Defaults to --outdir. "
+      "Pass an empty string to hand inputs over through shared memory instead."
+    ),
+  )
+
+  parser.add_argument(
     "--no-parquet",
     help="Disable writing parquet files.",
     default=False,
@@ -215,14 +228,16 @@ def parse_args():
   parser.add_argument(
     "--phase",
     default="all",
-    choices=["all", "pss", "prescoring", "final", "contributor"],
+    choices=["all", "split", "pss", "prescoring", "final", "contributor"],
     help=(
       "Run a single scoring phase instead of all phases in one process. Each phase is a "
       "separate OS process invoked sequentially by the caller, so memory is fully "
       "reclaimed between phases (matching production where each phase is its own binary). "
       "Intermediate results are written to --outdir/_intermediates/. "
       "Use 'all' (default) to run the entire pipeline in one process; useful for tests "
-      "and for environments without enough disk for intermediates."
+      "and for environments without enough disk for intermediates. "
+      "Use 'split' to run the four phases one after another, each in its own child process; "
+      "this is the mode intended for full-size public data on memory-constrained machines."
     ),
   )
   return parser.parse_args()
@@ -288,6 +303,13 @@ def _load_data(args, dataLoader=None, extraFrames=None):
   return notes, ratings, statusHistory, userEnrollment, reverseIdMapping, dataLoader
 
 
+def _drop_columns_in_place(df, columns):
+  """Remove columns from df without copying the remaining ones."""
+  for col in columns:
+    if col in df.columns:
+      del df[col]
+
+
 def _restore_outputs(reverseIdMapping, *dfs_and_cols):
   """Restore original public string IDs in output DataFrames when needed."""
   if reverseIdMapping is None:
@@ -320,6 +342,11 @@ def _run_pss_phase(args, dataLoader=None):
     )
   else:
     notes, ratings, _, _, _, _ = _load_data(args, dataLoader)
+    # Rater clustering reads the IDs, timestamps and helpfulness of ratings, not their tags.
+    _drop_columns_in_place(
+      ratings,
+      [c.helpfulKey, c.notHelpfulKey] + c.helpfulTagsTSVOrder + c.notHelpfulTagsTSVOrder,
+    )
     postSelectionSimilarityValues = run_rater_clustering(notes=notes, ratings=ratings)
 
   postSelectionSimilarityValues.to_parquet(pss_path)
@@ -337,6 +364,9 @@ def _run_prescoring_phase(args, dataLoader=None):
   postSelectionSimilarityValues = pd.read_parquet(os.path.join(idir, "pss_output.parquet"))
 
   previousScoredNotes, previousAuxiliaryNoteInfo = _load_previous_outputs(args)
+  # Hand ratings over without keeping a reference here, so prescoring is the only owner.
+  ratingsHandoff = [ratings]
+  del ratings
 
   (
     prescoringNoteModelOutput,
@@ -351,7 +381,8 @@ def _run_prescoring_phase(args, dataLoader=None):
   ) = run_prescoring(
     args,
     notes=notes,
-    ratings=ratings,
+    ratings=None,
+    ratingsHandoff=ratingsHandoff,
     noteStatusHistory=statusHistory,
     userEnrollment=userEnrollment,
     postSelectionSimilarityValues=postSelectionSimilarityValues,
@@ -505,6 +536,11 @@ def _run_contributor_phase(args, dataLoader=None):
     ],
   )
 
+  # Contributor scoring reads the IDs, timestamps, helpfulness and not-helpful tags of ratings.
+  _drop_columns_in_place(
+    ratings, [c.helpfulKey, c.notHelpfulKey, c.highVolumeRaterKey] + c.helpfulTagsTSVOrder
+  )
+
   # Contributor scoring runs on normalized IDs; restore public IDs on final output.
   helpfulnessScores = run_contributor_scoring(
     ratings=ratings,
@@ -599,6 +635,22 @@ def _run_scorer(
     write_parquet_local(auxNoteInfo, os.path.join(args.outdir, "aux_note_info.parquet"))
 
 
+def _run_phases_in_child_processes():
+  """Re-run this command line once per phase, each in a fresh interpreter, in pipeline order."""
+  argv = []
+  skipNext = False
+  for arg in sys.argv[1:]:
+    if skipNext:
+      skipNext = False
+    elif arg == "--phase":
+      skipNext = True
+    elif not arg.startswith("--phase="):
+      argv.append(arg)
+  for phase in ["pss", "prescoring", "final", "contributor"]:
+    logger.info(f"Starting child process for phase {phase}")
+    subprocess.run([sys.executable, sys.argv[0]] + argv + ["--phase", phase], check=True)
+
+
 _PHASE_RUNNERS = {
   "pss": _run_pss_phase,
   "prescoring": _run_prescoring_phase,
@@ -617,7 +669,13 @@ def main(
   logger.info(f"scorer python version: {sys.version}")
   logger.info(f"scorer pandas version: {pd.__version__}")
 
+  if getattr(args, "workerInputMmapDir", None) is None:
+    args.workerInputMmapDir = args.outdir
+    os.makedirs(args.outdir, exist_ok=True)
+
   phase = getattr(args, "phase", "all")
+  if phase == "split":
+    return _run_phases_in_child_processes()
   if phase == "all":
     return _run_scorer(args=args, dataLoader=dataLoader, extraScoringArgs=extraScoringArgs)
   return _PHASE_RUNNERS[phase](args, dataLoader)

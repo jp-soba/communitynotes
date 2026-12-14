@@ -18,6 +18,7 @@ logger = logging.getLogger("birdwatch.scorer")
 logger.setLevel(logging.INFO)
 
 _IN_GROUP = "inGroup"
+_ROW_POSITION = "rowPosition"
 
 
 class EmptyRatingException(Exception):
@@ -128,7 +129,20 @@ class Scorer(ABC):
     # Apply topic filter for topic models
     if self._includedTopics:
       notes = noteTopics[noteTopics[c.noteTopicKey].isin(self._includedTopics)][[c.noteIdKey]]
-      ratings = ratings.merge(notes)
+      # Run the merge on the key column alone and gather the matching rows of ratings by position.
+      positions = (
+        pd.DataFrame(
+          {
+            c.noteIdKey: ratings[c.noteIdKey].reset_index(drop=True),
+            _ROW_POSITION: np.arange(len(ratings)),
+          }
+        )
+        .merge(notes)[_ROW_POSITION]
+        .to_numpy()
+      )
+      ratings = ratings.take(positions)
+      ratings.index = pd.RangeIndex(len(ratings))
+      del positions
       noteStatusHistory = noteStatusHistory.merge(notes)
     if self._excludeTopics:
       ratings = ratings[~ratings[c.noteIdKey].isin(noteTopics[c.noteIdKey])]
@@ -144,18 +158,49 @@ class Scorer(ABC):
       userEnrollment.loc[:, _IN_GROUP] = (
         userEnrollment[c.modelingGroupKey].isin(self._includedGroups).astype(pd.BooleanDtype())
       )
-      ratings = ratings.merge(
+      # The merges run on key columns only.  positions tracks which row of ratings each merged row
+      # came from and inGroup holds the group membership of each merged row; the selected rows of
+      # ratings are gathered once at the end.
+      merged = pd.DataFrame(
+        {
+          c.raterParticipantIdKey: ratings[c.raterParticipantIdKey].reset_index(drop=True),
+          _ROW_POSITION: np.arange(len(ratings)),
+        }
+      ).merge(
         userEnrollment[[c.raterParticipantIdKey, _IN_GROUP]], on=c.raterParticipantIdKey, how="left"
       )
-      logger.info(f"  Ratings without assigned group: {ratings[_IN_GROUP].isna().sum()}")
+      positions = merged[_ROW_POSITION].to_numpy()
+      inGroup = merged[_IN_GROUP].reset_index(drop=True)
+      del merged
+      gc.collect()
+      logger.info(f"  Ratings without assigned group: {inGroup.isna().sum()}")
 
-      ratings = ratings.fillna({_IN_GROUP: self._includeUnassigned})
+      inGroup = inGroup.fillna(self._includeUnassigned)
       if self._strictInclusion:
         print("Excluding ratings outside of group")
-        ratios = ratings[[c.noteIdKey, _IN_GROUP]].groupby(c.noteIdKey).mean().reset_index()
-        ratings = ratings.merge(ratios[ratios[_IN_GROUP] >= self._captureThreshold][[c.noteIdKey]])
-      ratings = ratings.fillna({_IN_GROUP: self._includeUnassigned})
-      ratings = ratings[ratings[_IN_GROUP]].drop(columns=[_IN_GROUP])
+        noteIds = ratings[c.noteIdKey].iloc[positions].reset_index(drop=True)
+        ratios = (
+          pd.DataFrame({c.noteIdKey: noteIds, _IN_GROUP: inGroup})
+          .groupby(c.noteIdKey)
+          .mean()
+          .reset_index()
+        )
+        order = (
+          pd.DataFrame({c.noteIdKey: noteIds, _ROW_POSITION: np.arange(len(noteIds))})
+          .merge(ratios[ratios[_IN_GROUP] >= self._captureThreshold][[c.noteIdKey]])[_ROW_POSITION]
+          .to_numpy()
+        )
+        del noteIds
+        positions = positions[order]
+        inGroup = inGroup.iloc[order].reset_index(drop=True)
+        del order
+      keep = inGroup.to_numpy(dtype=bool)
+      del inGroup
+      ratings = ratings.take(positions[keep])
+      # Row labels are the positions of the kept rows within the merged frame.
+      ratings.index = pd.Index(np.flatnonzero(keep))
+      del positions, keep
+      gc.collect()
     logger.info(f"  Ratings after group filter: {len(ratings)}")
     return ratings, noteStatusHistory
 
@@ -198,11 +243,19 @@ class Scorer(ABC):
     userEnrollment.loc[:, _IN_GROUP] = (
       userEnrollment[c.modelingGroupKey].isin(self._includedGroups).astype(pd.BooleanDtype())
     )
-    ratings = ratings.merge(
+    # Only the note and rater IDs are needed to compute the in-group ratio of each note.
+    ratings = ratings[[c.noteIdKey, c.raterParticipantIdKey]].merge(
       userEnrollment[[c.raterParticipantIdKey, _IN_GROUP]], on=c.raterParticipantIdKey, how="left"
     )
-    ratings = ratings.fillna({_IN_GROUP: self._includeUnassigned})
-    ratios = ratings[[c.noteIdKey, _IN_GROUP]].groupby(c.noteIdKey).mean().reset_index()
+    ratings = pd.DataFrame(
+      {
+        c.noteIdKey: ratings[c.noteIdKey],
+        _IN_GROUP: ratings[_IN_GROUP].fillna(self._includeUnassigned),
+      }
+    )
+    ratios = ratings.groupby(c.noteIdKey).mean().reset_index()
+    del ratings
+    gc.collect()
     logger.info(f"  Original noteScores length: {len(noteScores)}")
     noteScores = noteScores.merge(
       ratios[ratios[_IN_GROUP] >= self._captureThreshold][[c.noteIdKey]]

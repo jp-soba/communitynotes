@@ -5,7 +5,7 @@ import os
 from typing import Dict, List, Optional, Tuple, Union
 
 from . import constants as c, note_status_history
-from .pandas_utils import get_df_info
+from .pandas_utils import get_df_info, take_rows_consuming
 from .pflip_plus_model import PFlipPlusModel
 
 import joblib
@@ -126,6 +126,183 @@ def apply_participant_id_mapping(
       raise ValueError(f"Found participant IDs missing from factorization mapping: {examples}")
     df[col] = mapped.astype(np.int64)
   logger.info("Applied existing participant ID factorization mapping.")
+
+
+# Rating columns that no scoring stage reads; the chunked ratings reader skips them at parse time.
+_unreadRatingColumns = frozenset(
+  [c.versionKey, c.agreeKey, c.disagreeKey, c.ratedOnTweetIdKey]
+)
+# Rating columns stored as integer codes into a table of distinct values while parsing.
+_dictionaryEncodedRatingColumns = (
+  c.raterParticipantIdKey,
+  c.helpfulnessLevelKey,
+  c.ratingSourceBucketedKey,
+)
+_ratingsChunkRows = 2_000_000
+
+
+def _ratings_tsv_paths(path: str) -> List[str]:
+  if os.path.isdir(path):
+    return [
+      os.path.join(path, filename) for filename in os.listdir(path) if filename.endswith(".tsv")
+    ]
+  return [path]
+
+
+def read_ratings_with_rater_codes(
+  ratingsPath: str, headers: bool
+) -> Optional[Tuple[Dict[str, object], List[str]]]:
+  """Read ratings TSV file(s) chunk by chunk into one fixed-width array per column.
+
+  Returns the columns (in TSV order, rows in the order tsv_reader yields them) and the list of
+  distinct rater IDs in order of first appearance.  raterParticipantId holds int32 positions into
+  that list (-1 for missing), so the ID strings exist once per rater instead of once per rating.
+  Nullable integer columns without any missing value share a single all-False mask array, so
+  they must not be assigned NA in place.  pd.DataFrame(columns, copy=False) gives a frame with
+  one block per column.
+
+  Returns None when the input has no rows.
+  """
+  keptCols = [col for col in c.ratingTSVColumns if col not in _unreadRatingColumns]
+  dtypes = {
+    col: (object if col in _dictionaryEncodedRatingColumns else c.ratingTSVTypeMapping[col])
+    for col in keptCols
+  }
+  pieces: Dict[str, List[np.ndarray]] = {col: [] for col in keptCols}
+  maskPieces: Dict[str, List[Tuple[int, np.ndarray]]] = {col: [] for col in keptCols}
+  maskedDtypes: Dict[str, object] = {}
+  dictionaries: Dict[str, Dict[str, int]] = {col: {} for col in _dictionaryEncodedRatingColumns}
+  numRows = 0
+  for path in _ratings_tsv_paths(ratingsPath):
+    with open(path, "r", encoding="utf-8") as handle:
+      firstLine = handle.readline()
+    numFields = len(firstLine.split("\t"))
+    if numFields != len(c.publicRatingTSVColumns):
+      raise ValueError(
+        f"Invalid input: Expected {len(c.publicRatingTSVColumns)} columns, but got {numFields}"
+      )
+    try:
+      reader = pd.read_csv(
+        path,
+        sep="\t",
+        names=c.publicRatingTSVColumns,
+        dtype=dtypes,
+        header=0 if headers else None,
+        index_col=[],
+        usecols=keptCols,
+        chunksize=_ratingsChunkRows,
+      )
+      for chunk in reader:
+        for col in keptCols:
+          if col in dictionaries:
+            codes, uniques = pd.factorize(chunk[col])
+            dictionary = dictionaries[col]
+            lookup = np.fromiter(
+              (dictionary.setdefault(value, len(dictionary)) for value in uniques),
+              dtype=np.int32,
+              count=len(uniques),
+            )
+            # Trailing -1 so that the missing-value code -1 maps to itself.
+            pieces[col].append(np.append(lookup, np.int32(-1))[codes])
+            continue
+          values = chunk[col].array
+          if isinstance(values, pd.arrays.IntegerArray):
+            maskedDtypes[col] = values.dtype
+            pieces[col].append(values._data.copy())
+            if values._mask.any():
+              maskPieces[col].append((numRows, values._mask.copy()))
+          else:
+            pieces[col].append(chunk[col].to_numpy(copy=True))
+        numRows += len(chunk)
+    except (ValueError, IndexError) as e:
+      raise ValueError(f"Invalid input: {e}")
+    logger.info(f"Read {numRows} ratings so far (through {path})")
+  if numRows == 0:
+    return None
+
+  sharedMask = np.zeros(numRows, dtype=bool)
+  columns: Dict[str, object] = {}
+  for col in keptCols:
+    values = np.concatenate(pieces.pop(col))
+    if col == c.raterParticipantIdKey:
+      columns[col] = values
+    elif col in dictionaries:
+      categories = sorted(dictionaries[col])
+      rank = {value: idx for idx, value in enumerate(categories)}
+      lookup = np.array(
+        [rank[value] for value in dictionaries[col]] + [-1],
+        dtype=np.int64,
+      )
+      columns[col] = pd.Categorical.from_codes(lookup[values], categories=pd.Index(categories))
+    elif col in maskedDtypes:
+      mask = sharedMask
+      if maskPieces[col]:
+        mask = np.zeros(numRows, dtype=bool)
+        for offset, maskPiece in maskPieces[col]:
+          mask[offset : offset + len(maskPiece)] = maskPiece
+      columns[col] = pd.arrays.IntegerArray(values, mask)
+    else:
+      columns[col] = values
+    del values
+  return columns, list(dictionaries[c.raterParticipantIdKey])
+
+
+def _first_occurrence_of_each_rating_row(ratings: pd.DataFrame) -> np.ndarray:
+  """Boolean array marking the rows drop_duplicates() would keep.
+
+  Fully duplicated rows necessarily repeat a (noteId, raterParticipantId) pair, so whole rows
+  are only compared within repeated pairs.  Asserts that the marked rows hold one rating per pair.
+  """
+  noteCodes, noteUniques = pd.factorize(ratings[c.noteIdKey].to_numpy())
+  raterCodes, raterUniques = pd.factorize(ratings[c.raterParticipantIdKey].to_numpy())
+  pairKeys = noteCodes.astype(np.int64, copy=False)
+  pairKeys *= max(len(raterUniques), 1)
+  pairKeys += raterCodes
+  del noteCodes, raterCodes, noteUniques
+  keep = np.ones(len(ratings), dtype=bool)
+  sortedKeys = np.sort(pairKeys)
+  repeated = sortedKeys[1:][sortedKeys[1:] == sortedKeys[:-1]]
+  del sortedKeys
+  if len(repeated) > 0:
+    candidatePositions = np.flatnonzero(np.isin(pairKeys, np.unique(repeated)))
+    candidates = ratings.iloc[candidatePositions]
+    duplicated = candidates.duplicated().to_numpy()
+    keep[candidatePositions[duplicated]] = False
+    remaining = candidates[~duplicated]
+    numRatings = int(keep.sum())
+    numUniqueRaterIdNoteIdPairs = numRatings - int(
+      remaining.duplicated(subset=[c.raterParticipantIdKey, c.noteIdKey]).sum()
+    )
+    assert (
+      numRatings == numUniqueRaterIdNoteIdPairs
+    ), f"Only {numUniqueRaterIdNoteIdPairs} unique raterId,noteId pairs but {numRatings} ratings"
+  return keep
+
+
+def _misleading_filter_rows(ratings: pd.DataFrame, noteStatusHistory: pd.DataFrame) -> np.ndarray:
+  """Boolean array marking the ratings _filter_misleading_notes keeps.
+
+  Evaluates the same conditions once per note in noteStatusHistory instead of once per rating;
+  ratings on notes absent from noteStatusHistory are dropped.
+  """
+  assert not noteStatusHistory[
+    c.noteIdKey
+  ].duplicated().any(), "noteStatusHistory must not contain duplicates"
+  classification = noteStatusHistory[c.classificationKey]
+  createdAtMillis = noteStatusHistory[c.createdAtMillisKey]
+  deletedNote = pd.isna(classification)
+  notDeletedMisleading = np.invert(deletedNote) & (
+    classification == c.notesSaysTweetIsMisleadingKey
+  )
+  deletedButInNSH = deletedNote & np.invert(pd.isna(createdAtMillis))
+  notDeletedNotMisleadingNewUI = (classification == c.noteSaysTweetIsNotMisleadingKey) & (
+    createdAtMillis > c.notMisleadingUILaunchTime
+  )
+  keepNote = (notDeletedMisleading | deletedButInNSH | notDeletedNotMisleadingNewUI).to_numpy(
+    dtype=bool, na_value=False
+  )
+  keptNoteIds = noteStatusHistory[c.noteIdKey].to_numpy()[keepNote]
+  return ratings[c.noteIdKey].isin(keptNoteIds).to_numpy()
 
 
 def read_from_strings(
@@ -570,14 +747,19 @@ def compute_helpful_num(ratings: pd.DataFrame):
     somewhat helpful: 0.5
     helpful: 1.0
   """
+  _assign_helpful_num(ratings)
+  ratings = ratings.loc[~pd.isna(ratings[c.helpfulNumKey])]
+  return ratings
+
+
+def _assign_helpful_num(ratings: pd.DataFrame) -> None:
+  """Add the "helpfulNum" column to ratings in place, leaving NaN where no answer maps."""
   ratings.loc[:, c.helpfulNumKey] = np.nan
   ratings.loc[ratings[c.helpfulKey] == 1, c.helpfulNumKey] = 1
   ratings.loc[ratings[c.notHelpfulKey] == 1, c.helpfulNumKey] = 0
   ratings.loc[ratings[c.helpfulnessLevelKey] == c.notHelpfulValueTsv, c.helpfulNumKey] = 0
   ratings.loc[ratings[c.helpfulnessLevelKey] == c.somewhatHelpfulValueTsv, c.helpfulNumKey] = 0.5
   ratings.loc[ratings[c.helpfulnessLevelKey] == c.helpfulValueTsv, c.helpfulNumKey] = 1
-  ratings = ratings.loc[~pd.isna(ratings[c.helpfulNumKey])]
-  return ratings
 
 
 def tag_high_volume_raters(ratings: pd.DataFrame, quantile=0.999):
@@ -596,7 +778,7 @@ def tag_high_volume_raters(ratings: pd.DataFrame, quantile=0.999):
   for numDays in [7, 28]:
     cutoff = ratings[c.createdAtMillisKey].max() - (numDays * 1000 * 60 * 60 * 24)
     counts = raters.merge(
-      ratings[ratings[c.createdAtMillisKey] > cutoff][c.raterParticipantIdKey]
+      ratings[c.raterParticipantIdKey][ratings[c.createdAtMillisKey] > cutoff]
       .value_counts()
       .to_frame()
       .reset_index(drop=False)
@@ -623,6 +805,7 @@ def preprocess_data(
   log: bool = True,
   ratingsOnly: bool = False,
   basic: bool = False,
+  consumeRatings: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
   """Populate helpfulNumKey, a unified column that merges the helpfulness answers from
   the V1 and V2 rating forms together, as described in
@@ -638,6 +821,9 @@ def preprocess_data(
       log (bool, optional): Defaults to True.
       ratingsOnly (bool, optional): Defaults to False
       basic (bool, optional): Defaults to false
+      consumeRatings (bool, optional): Filter rows without holding a second copy of ratings.
+        The passed ratings frame is emptied and must hold one block per column, as returned by
+        read_ratings_with_rater_codes.  Defaults to False.
 
   Returns:
       notes (pd.DataFrame)
@@ -646,7 +832,7 @@ def preprocess_data(
   """
   if log:
     logger.info(
-      f"Timestamp of latest rating in data: {pd.to_datetime(ratings[c.createdAtMillisKey], unit='ms').max()}",
+      f"Timestamp of latest rating in data: {pd.to_datetime(ratings[c.createdAtMillisKey].max(), unit='ms')}",
     )
     if not ratingsOnly:
       logger.info(
@@ -654,8 +840,13 @@ def preprocess_data(
       )
 
   if len(ratings) > 0:
-    ratings = remove_duplicate_ratings(ratings)
-    ratings = compute_helpful_num(ratings)
+    if consumeRatings:
+      ratings = take_rows_consuming(ratings, _first_occurrence_of_each_rating_row(ratings))
+      _assign_helpful_num(ratings)
+      ratings = take_rows_consuming(ratings, ~np.isnan(ratings[c.helpfulNumKey].to_numpy()))
+    else:
+      ratings = remove_duplicate_ratings(ratings)
+      ratings = compute_helpful_num(ratings)
     if not basic:
       ratings = tag_high_volume_raters(ratings)
       ratings[c.ratingSourceBucketedKey] = ratings[c.ratingSourceBucketedKey].astype("category")
@@ -671,7 +862,13 @@ def preprocess_data(
   noteStatusHistory = note_status_history.merge_note_info(noteStatusHistory, notes)
 
   if shouldFilterNotMisleadingNotes:
-    ratings = _filter_misleading_notes(notes, ratings, noteStatusHistory, log)
+    if consumeRatings:
+      keep = _misleading_filter_rows(ratings, noteStatusHistory)
+      # Same labels as the merge followed by a boolean row selection in _filter_misleading_notes.
+      ratings = take_rows_consuming(ratings, keep, index=pd.Index(np.flatnonzero(keep)))
+      del keep
+    else:
+      ratings = _filter_misleading_notes(notes, ratings, noteStatusHistory, log)
 
   if log:
     logger.info(
@@ -871,6 +1068,15 @@ class LocalDataLoader(CommunityNotesDataLoader):
     Returns:
         Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]: notes, ratings, noteStatusHistory, userEnrollment
     """
+    if (
+      self.normalizeParticipantIds
+      and self.shouldFilterNotMisleadingNotes
+      and None
+      not in (self.notesPath, self.ratingsPath, self.noteStatusHistoryPath, self.userEnrollmentPath)
+    ):
+      data = self._get_data_with_chunked_ratings()
+      if data is not None:
+        return data
     notes, ratings, noteStatusHistory, userEnrollment = read_from_tsv(
       self.notesPath,
       self.ratingsPath,
@@ -889,6 +1095,53 @@ class LocalDataLoader(CommunityNotesDataLoader):
       )
     notes, ratings, noteStatusHistory = preprocess_data(
       notes, ratings, noteStatusHistory, self.shouldFilterNotMisleadingNotes, self.log
+    )
+    return notes, ratings, noteStatusHistory, userEnrollment
+
+  def _get_data_with_chunked_ratings(
+    self,
+  ) -> Optional[Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]]:
+    """get_data for normalized participant IDs, reading ratings without per-row ID strings.
+
+    Returns None when the ratings input has no rows.
+    """
+    ratingColumnsAndRaterIds = read_ratings_with_rater_codes(self.ratingsPath, self.headers)
+    if ratingColumnsAndRaterIds is None:
+      return None
+    ratingColumns, raterIds = ratingColumnsAndRaterIds
+    notes, _, noteStatusHistory, userEnrollment = read_from_tsv(
+      self.notesPath,
+      None,
+      self.noteStatusHistoryPath,
+      self.userEnrollmentPath,
+      self.headers,
+    )
+    # One row per distinct rater ID stands in for the ratings frame, so the normalized value of
+    # every rater is computed once and then spread over the ratings by position.
+    raters = pd.DataFrame({c.raterParticipantIdKey: pd.Series(raterIds, dtype=c.participantIdDtype)})
+    del raterIds
+    self.participantIdReverseMapping = normalize_participant_ids(
+      [
+        (notes, c.noteAuthorParticipantIdKey),
+        (raters, c.raterParticipantIdKey),
+        (noteStatusHistory, c.noteAuthorParticipantIdKey),
+        (userEnrollment, c.participantIdKey),
+      ]
+    )
+    # Trailing -1 so that the missing-value position -1 maps to itself.
+    normalizedRaterIds = np.append(raters[c.raterParticipantIdKey].to_numpy(dtype=np.int64), -1)
+    ratingColumns[c.raterParticipantIdKey] = normalizedRaterIds[
+      ratingColumns[c.raterParticipantIdKey]
+    ]
+    ratings = pd.DataFrame(ratingColumns, copy=False)
+    del ratingColumns, raters, normalizedRaterIds
+    notes, ratings, noteStatusHistory = preprocess_data(
+      notes,
+      ratings,
+      noteStatusHistory,
+      self.shouldFilterNotMisleadingNotes,
+      self.log,
+      consumeRatings=True,
     )
     return notes, ratings, noteStatusHistory, userEnrollment
 

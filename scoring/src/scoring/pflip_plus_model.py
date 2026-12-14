@@ -30,6 +30,7 @@ The feature extraction and model training are implemented entirely in scikit-lea
 """
 
 # Standard libraries
+import gc
 from io import BytesIO
 import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -115,6 +116,7 @@ _STATS_COLS = [
   _MAX_DIFF,
   _MEAN_DIFF,
 ]
+_USER_TAG_CHUNK_ROWS = 500000
 _NOTE_CREATION_MILLIS = "noteCreationMillis"
 _TWEET_CREATION_MILLIS = "tweetCreationMillis"
 _RATED_ON_NOTE_ID = "ratedOnNoteId"
@@ -143,6 +145,30 @@ def _feature_log(features: pd.Series) -> pd.Series:
 def _get_timestamp_from_snowflake(snowflake: int) -> int:
   """Helper function to recover a timestamp from a snowflake ID."""
   return (snowflake >> 22) + 1288834974657
+
+
+def _merge_ratings_on_note(
+  ratings: pd.DataFrame, noteIds: pd.DataFrame, cols: List[str]
+) -> pd.DataFrame:
+  """Return ratings[cols].merge(noteIds), where noteIds holds a single noteId column.
+
+  The join is resolved on the noteId column alone and the matching rows are then gathered
+  one column at a time, so the full ratings frame is never duplicated.
+  """
+  rowPos = "_rowPos"
+  merged = (
+    ratings[[c.noteIdKey]]
+    .assign(**{rowPos: np.arange(len(ratings))})
+    .merge(noteIds[[c.noteIdKey]], on=c.noteIdKey)
+  )
+  positions = merged[rowPos].to_numpy()
+  columns = [
+    merged[c.noteIdKey]
+    if col == c.noteIdKey
+    else ratings[col].iloc[positions].reset_index(drop=True)
+    for col in cols
+  ]
+  return pd.concat(columns, axis=1)
 
 
 def _set_to_list(series: pd.Series) -> List:
@@ -491,19 +517,30 @@ class PFlipPlusModel(object):
       scoredNotes: pd.DataFrame specifying which notes are actually being scored
     """
     # Augment ratings with tweetId and classification
+    # The joins run on a frame holding only the noteId and row position of each rating; the
+    # remaining rating columns are gathered once for the surviving {note, peer} rows.
     beforeMerge = len(ratings)
-    ratings = ratings.merge(notes[[c.noteIdKey, c.tweetIdKey, c.classificationKey]])
-    assert len(ratings) == beforeMerge
-    ratings = ratings.rename(columns={c.noteIdKey: _RATED_ON_NOTE_ID})
+    rowPos = "_rowPos"
+    peers = ratings[[c.noteIdKey]].assign(**{rowPos: np.arange(len(ratings))})
+    peers = peers.merge(notes[[c.noteIdKey, c.tweetIdKey, c.classificationKey]])
+    assert len(peers) == beforeMerge
+    peers = peers.rename(columns={c.noteIdKey: _RATED_ON_NOTE_ID})
     # Create one copy of each rating for each scored note on the post, excluding
     # ratings that occur on that post itself
     assert len(scoredNotes) == len(scoredNotes[[c.noteIdKey, c.tweetIdKey]].drop_duplicates())
-    ratings = ratings.merge(scoredNotes[[c.noteIdKey, c.tweetIdKey]], on=c.tweetIdKey)
-    ratings = ratings[
-      ratings[c.noteIdKey] != ratings[_RATED_ON_NOTE_ID]
+    peers = peers.merge(scoredNotes[[c.noteIdKey, c.tweetIdKey]], on=c.tweetIdKey)
+    peers = peers[
+      peers[c.noteIdKey] != peers[_RATED_ON_NOTE_ID]
     ]  # throw out ratings that occur on the note itself
-    ratings = ratings.drop(columns={c.tweetIdKey})
-    return ratings
+    positions = peers[rowPos].to_numpy()
+    columns = [
+      peers[_RATED_ON_NOTE_ID]
+      if col == c.noteIdKey
+      else ratings[col].iloc[positions].set_axis(peers.index)
+      for col in ratings.columns
+    ]
+    columns.extend([peers[c.classificationKey], peers[c.noteIdKey]])
+    return pd.concat(columns, axis=1)
 
   def _apply_cutoff(self, ratings: pd.DataFrame, scoredNotes: pd.DataFrame) -> pd.DataFrame:
     """Filter a ratings DF to only contain ratings before an applicable cutoff.
@@ -513,12 +550,24 @@ class PFlipPlusModel(object):
       scoredNotes: pd.DataFrame specifying scoring cutoff timestamps
     """
     assert scoredNotes[_SCORING_CUTOFF_MTS].isna().sum() == 0
+    # The cutoff join and filter run on the noteId, timestamp and row position of each rating;
+    # the remaining rating columns are gathered once for the surviving rows.
     beforeMerge = len(ratings)
-    ratings = ratings.merge(scoredNotes[[c.noteIdKey, _SCORING_CUTOFF_MTS]])
-    assert len(ratings) == beforeMerge
-    return ratings[ratings[c.createdAtMillisKey] <= ratings[_SCORING_CUTOFF_MTS]].drop(
-      columns=_SCORING_CUTOFF_MTS
+    rowPos = "_rowPos"
+    kept = ratings[[c.noteIdKey, c.createdAtMillisKey]].assign(
+      **{rowPos: np.arange(len(ratings))}
     )
+    kept = kept.merge(scoredNotes[[c.noteIdKey, _SCORING_CUTOFF_MTS]])
+    assert len(kept) == beforeMerge
+    kept = kept[kept[c.createdAtMillisKey] <= kept[_SCORING_CUTOFF_MTS]]
+    positions = kept[rowPos].to_numpy()
+    columns = [
+      kept[col]
+      if col in (c.noteIdKey, c.createdAtMillisKey)
+      else ratings[col].iloc[positions].set_axis(kept.index)
+      for col in ratings.columns
+    ]
+    return pd.concat(columns, axis=1)
 
   def _get_note_writing_latency(self, notes: pd.DataFrame) -> pd.DataFrame:
     """Identify the time in milliseconds from post to note creation."""
@@ -685,17 +734,31 @@ class PFlipPlusModel(object):
     Returns:
       pd.DataFrame with two columns: noteIds and all user helpfulness ratings on the note.
     """
-    raters = ratings[c.raterParticipantIdKey].astype(str)
-    helpfulnessRatings = ratings[[c.noteIdKey]].copy()
-    helpfulnessRatings.loc[:, _USER_HELPFULNESS_RATINGS] = (
-      raters + ":" + ratings[c.helpfulnessLevelKey].astype(str)
+    noteIds = ratings[c.noteIdKey]
+    raters = ratings[c.raterParticipantIdKey]
+    levels = ratings[c.helpfulnessLevelKey]
+    # Maps each noteId to the set of its "rater:helpfulnessLevel" strings, accumulated in
+    # rating order over fixed-size row chunks.
+    noteRatingSets: Dict[Any, set] = {}
+    for start in range(0, len(ratings), _USER_TAG_CHUNK_ROWS):
+      stop = start + _USER_TAG_CHUNK_ROWS
+      userRatings = (
+        raters.iloc[start:stop].astype(str) + ":" + levels.iloc[start:stop].astype(str)
+      )
+      for noteId, userRating in zip(noteIds.iloc[start:stop], userRatings):
+        noteRatings = noteRatingSets.get(noteId)
+        if noteRatings is None:
+          noteRatings = set()
+          noteRatingSets[noteId] = noteRatings
+        noteRatings.add(userRating)
+      del userRatings
+    helpfulnessRatings = pd.DataFrame(
+      {
+        c.noteIdKey: pd.Series(list(noteRatingSets.keys()), dtype=noteIds.dtype),
+        _USER_HELPFULNESS_RATINGS: pd.Series(list(noteRatingSets.values()), dtype=object),
+      }
     )
-    helpfulnessRatings = (
-      helpfulnessRatings[[c.noteIdKey, _USER_HELPFULNESS_RATINGS]]
-      .groupby(c.noteIdKey)
-      .agg(set)
-      .reset_index(drop=False)
-    )
+    del noteRatingSets
     helpfulnessRatings = notes.merge(helpfulnessRatings, how="left")
     helpfulnessRatings[_USER_HELPFULNESS_RATINGS] = helpfulnessRatings[
       _USER_HELPFULNESS_RATINGS
@@ -742,18 +805,30 @@ class PFlipPlusModel(object):
     Returns:
       pd.DataFrame containing one row per note and one column containing all user rating tags.
     """
-    ratingTags = ratings[[c.noteIdKey, c.raterParticipantIdKey] + tagCols].copy()
     tagStrs = np.array(tagCols)
-    ratingTags[outCol] = [
-      {f"{rater}:{tag}" for tag in tagStrs[np.where(row)[0]]}
-      for rater, row in zip(ratingTags[c.raterParticipantIdKey], ratingTags[tagCols].values)
-    ]
-    ratingTags = (
-      ratingTags[[c.noteIdKey, outCol]]
-      .groupby(c.noteIdKey)
-      .agg(lambda x: set().union(*x))
-      .reset_index(drop=False)
+    noteIds = ratings[c.noteIdKey]
+    raters = ratings[c.raterParticipantIdKey]
+    # Maps each noteId to the union of its per-rating tag sets, accumulated in rating order
+    # over fixed-size row chunks.
+    noteTagSets: Dict[Any, set] = {}
+    for start in range(0, len(ratings), _USER_TAG_CHUNK_ROWS):
+      stop = start + _USER_TAG_CHUNK_ROWS
+      tagValues = ratings.iloc[start:stop][tagCols].values
+      for noteId, rater, row in zip(noteIds.iloc[start:stop], raters.iloc[start:stop], tagValues):
+        userTags = {f"{rater}:{tag}" for tag in tagStrs[np.where(row)[0]]}
+        noteTags = noteTagSets.get(noteId)
+        if noteTags is None:
+          noteTags = set()
+          noteTagSets[noteId] = noteTags
+        noteTags.update(userTags)
+      del tagValues
+    ratingTags = pd.DataFrame(
+      {
+        c.noteIdKey: pd.Series(list(noteTagSets.keys()), dtype=noteIds.dtype),
+        outCol: pd.Series(list(noteTagSets.values()), dtype=object),
+      }
     )
+    del noteTagSets
     ratingTags = notes[[c.noteIdKey]].merge(ratingTags, how="left")
     ratingTags[outCol] = ratingTags[outCol].apply(
       lambda userTags: userTags if isinstance(userTags, set) else {}
@@ -1088,7 +1163,9 @@ class PFlipPlusModel(object):
         )
       # Prune to notes that have ratings (ratings may have been reduced by upstream filtering
       # such as --pct pruning or Post Selection Similarity, leaving some notes without ratings)
-      noteIdsWithRatings = set(ratings.merge(scoredNotes[[c.noteIdKey]])[c.noteIdKey])
+      noteIdsWithRatings = set(
+        ratings[[c.noteIdKey]].merge(scoredNotes[[c.noteIdKey]])[c.noteIdKey]
+      )
       scoredNotes = scoredNotes[scoredNotes[c.noteIdKey].isin(noteIdsWithRatings)]
       if explicitScoringCutoff is not None:
         # Use the caller-supplied per-note cutoff timestamps; skip the stabilization-derived cutoff.
@@ -1104,7 +1181,7 @@ class PFlipPlusModel(object):
         # Compute scoring cutoffs based on when the note entered and left stabilization
         scoringCutoff = self._compute_scoring_cutoff(
           noteStatusHistory.merge(scoredNotes[[c.noteIdKey]]),
-          ratings.merge(scoredNotes[[c.noteIdKey]]),
+          ratings[[c.noteIdKey, c.createdAtMillisKey]].merge(scoredNotes[[c.noteIdKey]]),
           cutoff,
         )
       if prepareForTraining:
@@ -1123,7 +1200,7 @@ class PFlipPlusModel(object):
         if len(labels) != len(labelsWithScoringCutoff):
           missingCutoffLabels = labels[~labels[c.noteIdKey].isin(scoringCutoff[c.noteIdKey])]
           missingCutoffRatingCounts = (
-            ratings[ratings[c.noteIdKey].isin(missingCutoffLabels[c.noteIdKey])]
+            ratings[[c.noteIdKey]][ratings[c.noteIdKey].isin(missingCutoffLabels[c.noteIdKey])]
             .groupby(c.noteIdKey)
             .size()
           )
@@ -1159,7 +1236,14 @@ class PFlipPlusModel(object):
       scoredNotes[[c.tweetIdKey]].drop_duplicates()
     )[[c.noteIdKey]]
     assert len(adjacentNotes) == adjacentNotes[c.noteIdKey].nunique()
-    ratings = ratings.merge(adjacentNotes)
+    # Only the columns consumed by feature extraction are carried forward.
+    ratings = _merge_ratings_on_note(
+      ratings,
+      adjacentNotes,
+      [c.noteIdKey, c.raterParticipantIdKey, c.createdAtMillisKey, c.helpfulnessLevelKey]
+      + c.helpfulTagsTSVOrder
+      + c.notHelpfulTagsTSVOrder,
+    )
     assert len(ratings) == len(ratings[[c.noteIdKey, c.raterParticipantIdKey]].drop_duplicates())
     # Associate rater factors
     raterFactors = self._compute_rater_factors(prescoringRaterModelOutput)
@@ -1178,6 +1262,8 @@ class PFlipPlusModel(object):
     peerNonMisleadingRatings = peerRatings[
       peerRatings[c.classificationKey] == c.noteSaysTweetIsNotMisleadingKey
     ]
+    del ratings, peerRatings
+    gc.collect()
     if applyCutoff:
       localRatings = self._apply_cutoff(localRatings, scoredNotes)
       peerMisleadingRatings = self._apply_cutoff(peerMisleadingRatings, scoredNotes)

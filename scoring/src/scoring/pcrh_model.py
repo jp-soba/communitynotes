@@ -136,6 +136,13 @@ def _ratings_keep_cols(ratings: pd.DataFrame) -> Tuple[List[str], List[str]]:
   return _RATINGS_BASE_COLS + tagCols, tagCols
 
 
+def _select_rows(
+  ratings: pd.DataFrame, cols: List[str], rowMask: np.ndarray
+) -> pd.DataFrame:
+  """Return ratings.loc[rowMask, cols], gathering the selected rows one column at a time."""
+  return pd.concat([ratings[col][rowMask] for col in cols], axis=1)
+
+
 class PCRHModel:
   def __init__(
     self,
@@ -170,25 +177,42 @@ class PCRHModel:
     "MFExpansionScorer": c.coreGroups | c.expansionGroups,
   }
 
+  def _group_mask(
+    self,
+    ratings: pd.DataFrame,
+    userEnrollment: Optional[pd.DataFrame],
+  ) -> Optional[np.ndarray]:
+    """Return a row mask of ratings from raters whose modelingGroup is allowed for modelName.
+
+    Returns None when no group restriction applies.
+    """
+    allowedGroups = self._MODEL_GROUPS.get(self._modelName)
+    if allowedGroups is None or userEnrollment is None:
+      return None
+    eligible = userEnrollment.loc[
+      userEnrollment[c.modelingGroupKey].isin(allowedGroups), c.participantIdKey
+    ]
+    raters = ratings[c.raterParticipantIdKey]
+    if raters.dtype == np.int64 and eligible.dtype == np.int64:
+      # Integer ids match exactly when their string forms match.
+      mask = raters.isin(eligible).to_numpy()
+    else:
+      mask = raters.astype(str).isin(set(eligible.astype(str))).to_numpy()
+    logger.info(
+      f"PCRH group filter ({self._modelName}): {len(ratings):,} -> {int(mask.sum()):,} ratings"
+    )
+    return mask
+
   def _filter_ratings_by_group(
     self,
     ratings: pd.DataFrame,
     userEnrollment: Optional[pd.DataFrame],
   ) -> pd.DataFrame:
     """Restrict ratings to raters whose modelingGroup is in the allowed set for modelName."""
-    allowedGroups = self._MODEL_GROUPS.get(self._modelName)
-    if allowedGroups is None or userEnrollment is None:
+    mask = self._group_mask(ratings, userEnrollment)
+    if mask is None:
       return ratings
-    eligibleIds = set(
-      userEnrollment.loc[
-        userEnrollment[c.modelingGroupKey].isin(allowedGroups), c.participantIdKey
-      ].astype(str)
-    )
-    before = len(ratings)
-    mask = ratings[c.raterParticipantIdKey].astype(str).isin(eligibleIds)
-    ratings = ratings[mask]
-    logger.info(f"PCRH group filter ({self._modelName}): {before:,} -> {len(ratings):,} ratings")
-    return ratings
+    return ratings[mask]
 
   @staticmethod
   def _extract_factor_lookup(
@@ -519,7 +543,11 @@ class PCRHModel:
     dropping the long tail of ratings beyond the cascade horizon.
     """
     maxN = max(self._cascadeNs)
-    r = ratings.sort_values([c.noteIdKey, c.createdAtMillisKey], kind="mergesort")
+    # Ranking and filtering run on the sort keys plus the row position of each rating; the
+    # remaining rating columns are gathered once for the surviving rows.
+    rowPos = "_rowPos"
+    r = ratings[[c.noteIdKey, c.createdAtMillisKey]].assign(**{rowPos: np.arange(len(ratings))})
+    r = r.sort_values([c.noteIdKey, c.createdAtMillisKey], kind="mergesort")
     r["_global_rank"] = r.groupby(c.noteIdKey, sort=False).cumcount() + 1
     boundary = r.loc[r["_global_rank"] == maxN, [c.noteIdKey, c.createdAtMillisKey]].rename(
       columns={c.createdAtMillisKey: "_boundary_millis"}
@@ -529,7 +557,16 @@ class PCRHModel:
       r["_boundary_millis"].notna() & r[c.createdAtMillisKey].le(r["_boundary_millis"])
     )
     before = len(r)
-    r = r.loc[keep].drop(columns=["_boundary_millis"])
+    r = r.loc[keep]
+    positions = r[rowPos].to_numpy()
+    columns = [
+      r[col]
+      if col in (c.noteIdKey, c.createdAtMillisKey)
+      else ratings[col].iloc[positions].set_axis(r.index)
+      for col in ratings.columns
+    ]
+    columns.append(r["_global_rank"])
+    r = pd.concat(columns, axis=1)
     logger.info(
       f"PCRH rating truncate (max_n={maxN}): {before:,} -> {len(r):,} ratings "
       f"(keeps rank<=max_n plus timestamp ties at boundary)"
@@ -651,10 +688,9 @@ class PCRHModel:
     userEnrollment: Optional[pd.DataFrame] = None,
     noteTopics: Optional[pd.DataFrame] = None,
   ) -> None:
-    ratings = self._filter_ratings_by_group(ratings, userEnrollment)
+    groupMask = self._group_mask(ratings, userEnrollment)
     keepCols, _ = _ratings_keep_cols(ratings)
-    ratings = ratings.loc[:, [col for col in keepCols if col in ratings.columns]].copy()
-    ratings[c.raterParticipantIdKey] = ratings[c.raterParticipantIdKey].astype(str)
+    keepCols = [col for col in keepCols if col in ratings.columns]
     raterFactorLookup, scoredRaterIds = self._get_rater_factor_lookup(prescoringRaterModelOutput)
     topicFactorLookups = self._build_topic_factor_lookups(prescoringRaterModelOutput)
     if topicFactorLookups:
@@ -665,8 +701,13 @@ class PCRHModel:
     recentNoteMask = notes[c.createdAtMillisKey] > self._trainingCutoffMillis
     recentNoteIds = notes.loc[recentNoteMask, c.noteIdKey]
     nRecentNotes = int(recentNoteMask.sum())
-    recentRatings = ratings[ratings[c.noteIdKey].isin(set(recentNoteIds.to_numpy()))]
-    del ratings, recentNoteIds, recentNoteMask
+    # Rows from allowed raters on recent notes, restricted to the feature columns.
+    rowMask = ratings[c.noteIdKey].isin(set(recentNoteIds.to_numpy())).to_numpy()
+    if groupMask is not None:
+      rowMask = rowMask & groupMask
+    recentRatings = _select_rows(ratings, keepCols, rowMask)
+    recentRatings[c.raterParticipantIdKey] = recentRatings[c.raterParticipantIdKey].astype(str)
+    del ratings, recentNoteIds, recentNoteMask, rowMask, groupMask
     gc.collect()
     logger.info(
       f"PCRH training: {nRecentNotes:,} notes, {len(recentRatings):,} ratings (pre-truncate)"
@@ -792,13 +833,15 @@ class PCRHModel:
       )
     if previousPcrhNoteIds is None:
       previousPcrhNoteIds = set()
-    ratings = self._filter_ratings_by_group(ratings, userEnrollment)
+    groupMask = self._group_mask(ratings, userEnrollment)
     keepCols, _ = _ratings_keep_cols(ratings)
-    ratings = ratings[keepCols].copy()
-    ratings[c.raterParticipantIdKey] = ratings[c.raterParticipantIdKey].astype(str)
     raterFactorLookup, scoredRaterIds = self._get_rater_factor_lookup(prescoringRaterModelOutput)
     topicFactorLookups = self._build_topic_factor_lookups(prescoringRaterModelOutput)
-    ratingCounts = ratings.groupby(c.noteIdKey).size().reset_index(name="n_ratings")
+    ratedNoteIds = ratings[[c.noteIdKey]]
+    if groupMask is not None:
+      ratedNoteIds = ratedNoteIds[groupMask]
+    ratingCounts = ratedNoteIds.groupby(c.noteIdKey).size().reset_index(name="n_ratings")
+    del ratedNoteIds
     minN = min(self._cascadeNs)
     eligible = ratingCounts[
       (ratingCounts["n_ratings"] >= minN) & (ratingCounts["n_ratings"] <= 100)
@@ -814,7 +857,13 @@ class PCRHModel:
     eligible["N"] = eligible["n_ratings"]
     eligibleNids = set(eligible[c.noteIdKey])
     notesE = notes[notes[c.noteIdKey].isin(eligibleNids)]
-    ratingsE = ratings[ratings[c.noteIdKey].isin(eligibleNids)]
+    # Rows from allowed raters on eligible notes, restricted to the feature columns.
+    rowMask = ratings[c.noteIdKey].isin(eligibleNids).to_numpy()
+    if groupMask is not None:
+      rowMask = rowMask & groupMask
+    ratingsE = _select_rows(ratings, keepCols, rowMask)
+    ratingsE[c.raterParticipantIdKey] = ratingsE[c.raterParticipantIdKey].astype(str)
+    del rowMask, groupMask
     feats = self._build_prediction_features(
       notesE,
       ratingsE,

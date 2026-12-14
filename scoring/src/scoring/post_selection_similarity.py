@@ -1,9 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import logging
 import math
 import os
 import sys
-from typing import Callable, Dict, Iterator, List, Tuple, TypeVar
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 from . import constants as c
 
@@ -15,6 +16,15 @@ logger = logging.getLogger("birdwatch.post_selection_similarity")
 logger.setLevel(logging.INFO)
 
 _ID_MASK = (1 << 32) - 1
+# Target number of rating rows per pair-counting pass; larger inputs are split across
+# shard-range passes.
+_PAIR_COUNT_ROWS_PER_PASS = 32_000_000
+# Unique (noteId, rater) counts are only logged for inputs up to this many rows.
+_MAX_ROWS_FOR_UNIQUE_RATING_LOG = 50_000_000
+# Temporary column holding the row position of a rating within the input frame.
+_RATING_POS_KEY = "_ratingPosition"
+# Row chunk size for array scans over the full ratings columns.
+_ROW_CHUNK = 16_000_000
 _T = TypeVar("_T")
 
 
@@ -75,8 +85,11 @@ class _ShardedPairCounter:
     batch_size: int = 16_000_000,
     min_compact_size: int = 4_000_000,
     max_workers: int = 8,
+    active_shards: Optional[Tuple[int, int]] = None,
   ):
     assert num_shards >= 1 and (num_shards & (num_shards - 1)) == 0
+    # When set, only pairs hashing to shards in [lo, hi) are retained; others are discarded.
+    self._active_shards = active_shards
     self._num_shards = num_shards
     self._shard_mask = np.uint64(num_shards - 1)
     self._batch_size = batch_size
@@ -129,6 +142,14 @@ class _ShardedPairCounter:
       self._append_to_shard(0, batch)
       return
     shards = (((batch >> np.uint64(32)) ^ batch) & self._shard_mask).astype(np.int32)
+    if self._active_shards is not None:
+      lo, hi = self._active_shards
+      active = (shards >= lo) & (shards < hi)
+      batch = batch[active]
+      shards = shards[active]
+      del active
+      if len(batch) == 0:
+        return
     counts = np.bincount(shards, minlength=self._num_shards)
     order = np.argsort(shards, kind="quicksort")
     sorted_batch = batch[order]
@@ -276,6 +297,14 @@ def _emit_packed_pairs_to_counter(
   if len(ratings) <= 1:
     return
 
+  tweet_bounds, note_bounds, times, raters = _sorted_window_inputs_from_frame(ratings)
+  _emit_sorted_packed_pairs_to_counter(tweet_bounds, note_bounds, times, raters, windowMillis, counter)
+
+
+def _sorted_window_inputs_from_frame(
+  ratings: pd.DataFrame,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Return ``(tweet_bounds, note_bounds, times, raters)`` sorted by ``(tweet, note, time)``."""
   tweet_codes, note_ids, times, raters = _sort_ratings_by_tweet_note_time(ratings, pack_raters=True)
   n_rows = len(raters)
 
@@ -288,8 +317,18 @@ def _emit_packed_pairs_to_counter(
   note_change = tweet_change.copy()
   note_change[1:n_rows] |= note_ids[1:] != note_ids[:-1]
   note_bounds = np.flatnonzero(note_change)
-  del tweet_codes, note_ids, tweet_change, note_change
+  return tweet_bounds, note_bounds, times, raters
 
+
+def _emit_sorted_packed_pairs_to_counter(
+  tweet_bounds: np.ndarray,
+  note_bounds: np.ndarray,
+  times: np.ndarray,
+  raters: np.ndarray,
+  windowMillis: int,
+  counter: _ShardedPairCounter,
+) -> None:
+  """Feed per-tweet deduplicated packed pairs from ``(tweet, note, time)``-sorted arrays."""
   small_pairs: List[int] = []
   max_small_buf = 1_000_000
   max_tweet_raw = 16_000_000
@@ -386,13 +425,48 @@ def _compute_filtered_pair_counts_packed(
   """Count packed int64 pairs and filter by PMI / minSim without building a giant Python dict."""
   if len(ratings) <= 1 or not raterTotalsDict:
     return {}
+  tweet_bounds, note_bounds, times, raters = _sorted_window_inputs_from_frame(ratings)
+  return _compute_filtered_pair_counts_sorted(
+    tweet_bounds,
+    note_bounds,
+    times,
+    raters,
+    windowMillis,
+    raterTotalsDict,
+    N,
+    pmiPseudocounts,
+    minSimPseudocounts,
+    smoothedNpmiThreshold,
+    minimumRatingProportionThreshold,
+  )
 
-  num_shards = 64 if len(ratings) >= 500_000 else 1
+
+def _compute_filtered_pair_counts_sorted(
+  tweet_bounds: np.ndarray,
+  note_bounds: np.ndarray,
+  times: np.ndarray,
+  raters: np.ndarray,
+  windowMillis: int,
+  raterTotalsDict: Dict,
+  N: int,
+  pmiPseudocounts: int,
+  minSimPseudocounts: int,
+  smoothedNpmiThreshold: float,
+  minimumRatingProportionThreshold: float,
+) -> Dict[int, Tuple[float, float]]:
+  """Count and filter packed pairs from ``(tweet, note, time)``-sorted arrays.
+
+  Pairs are counted in one or more passes over disjoint shard ranges so that only a
+  fraction of the unique pairs is held in memory at a time.  Shards are visited in
+  ascending order, so the resulting dict matches a single pass over all shards.
+  """
+  n_rows = len(raters)
+  if n_rows <= 1 or not raterTotalsDict:
+    return {}
+
+  num_shards = 64 if n_rows >= 500_000 else 1
   max_workers = min(8, os.cpu_count() or 1)
-  counter = _ShardedPairCounter(num_shards=num_shards, max_workers=max_workers)
-
-  with c.time_block("Compute pair counts dict"):
-    _emit_packed_pairs_to_counter(ratings, windowMillis, counter)
+  num_passes = max(1, min(num_shards, math.ceil(n_rows / _PAIR_COUNT_ROWS_PER_PASS)))
 
   min_rater_total = min(raterTotalsDict.values())
   min_co_ratings = _min_co_ratings_for_thresholds(
@@ -486,12 +560,231 @@ def _compute_filtered_pair_counts_packed(
     kept_ms = min_sim_prop[keep].tolist()
     return {k: (npmi, ms) for k, npmi, ms in zip(kept_keys, kept_npmi, kept_ms)}
 
-  with c.time_block("Compute PMI and minSim"):
-    shard_results = counter.map_shards(_filter_shard)
-    filtered: Dict[int, Tuple[float, float]] = {}
-    for shard_dict in shard_results:
-      filtered.update(shard_dict)
-    return filtered
+  filtered: Dict[int, Tuple[float, float]] = {}
+  for pass_idx in range(num_passes):
+    shard_lo = (pass_idx * num_shards) // num_passes
+    shard_hi = ((pass_idx + 1) * num_shards) // num_passes
+    counter = _ShardedPairCounter(
+      num_shards=num_shards,
+      max_workers=max_workers,
+      active_shards=None if num_passes == 1 else (shard_lo, shard_hi),
+    )
+    with c.time_block(f"Compute pair counts dict (pass {pass_idx + 1}/{num_passes})"):
+      _emit_sorted_packed_pairs_to_counter(
+        tweet_bounds, note_bounds, times, raters, windowMillis, counter
+      )
+    with c.time_block("Compute PMI and minSim"):
+      for shard_dict in counter.map_shards(_filter_shard):
+        filtered.update(shard_dict)
+    del counter
+    gc.collect()
+  return filtered
+
+
+def _is_int64(series: pd.Series) -> bool:
+  return series.dtype == np.int64
+
+
+def _select_ratings_within_note_latency(
+  ratings: pd.DataFrame,
+  notes: pd.DataFrame,
+  rowMask: pd.Series,
+  maxLatencyMillis: int,
+) -> Optional[pd.DataFrame]:
+  """Return rater/note/time columns for masked ratings within maxLatencyMillis of note creation.
+
+  The result holds exactly the rows (in ratings order) which survive an inner merge with
+  notes on noteId followed by a filter on latency <= maxLatencyMillis.  Returns None when
+  the columns are not plain int64 or note IDs are not unique.
+  """
+  cols = [c.raterParticipantIdKey, c.noteIdKey, c.createdAtMillisKey]
+  noteIdCol = notes[c.noteIdKey]
+  noteMillisCol = notes[c.createdAtMillisKey]
+  ratingNoteCol = ratings[c.noteIdKey]
+  ratingMillisCol = ratings[c.createdAtMillisKey]
+  if (
+    len(notes) == 0
+    or not all(_is_int64(col) for col in (noteIdCol, noteMillisCol, ratingNoteCol, ratingMillisCol))
+    or not noteIdCol.is_unique
+  ):
+    return None
+  noteIdArr = noteIdCol.to_numpy()
+  noteOrder = np.argsort(noteIdArr, kind="stable")
+  sortedNoteIds = noteIdArr[noteOrder]
+  sortedNoteMillis = noteMillisCol.to_numpy()[noteOrder]
+  lastPos = len(sortedNoteIds) - 1
+  ratingNoteArr = ratingNoteCol.to_numpy()
+  ratingMillisArr = ratingMillisCol.to_numpy()
+  maskArr = rowMask.to_numpy(dtype=bool, na_value=False)
+  n = len(ratingNoteArr)
+  keep = np.zeros(n, dtype=bool)
+  for start in range(0, n, _ROW_CHUNK):
+    end = min(start + _ROW_CHUNK, n)
+    rows = np.flatnonzero(maskArr[start:end])
+    if len(rows) == 0:
+      continue
+    rows += start
+    rowNotes = ratingNoteArr[rows]
+    pos = np.searchsorted(sortedNoteIds, rowNotes)
+    np.minimum(pos, lastPos, out=pos)
+    ok = sortedNoteIds[pos] == rowNotes
+    ok &= (ratingMillisArr[rows] - sortedNoteMillis[pos]) <= maxLatencyMillis
+    keep[rows[ok]] = True
+  return pd.DataFrame({col: ratings[col].array[keep] for col in cols})
+
+
+def _build_sorted_window_inputs(
+  notes: pd.DataFrame,
+  ratings: pd.DataFrame,
+  minUniquePosts: int,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[int, int], int]]:
+  """Array-based equivalent of _preprocess_ratings plus rater total / eligibility filtering.
+
+  Returns ``(tweet_bounds, note_bounds, times, raters, raterTotalsDict, N)`` where the
+  arrays cover ratings on notes with tweetId != -1 from raters with at least minUniquePosts
+  distinct tweets, sorted by ``(tweet, note, createdAtMillis)`` with ties in ratings order.
+  N is the number of distinct (tweetId, rater) pairs before the rater filter.  Returns None
+  when the inputs are not plain int64 columns with unique note IDs and packable rater IDs.
+  """
+  noteIdCol = notes[c.noteIdKey]
+  tweetIdCol = notes[c.tweetIdKey]
+  ratingNoteCol = ratings[c.noteIdKey]
+  ratingRaterCol = ratings[c.raterParticipantIdKey]
+  ratingMillisCol = ratings[c.createdAtMillisKey]
+  if (
+    len(notes) == 0
+    or len(ratings) == 0
+    or not all(
+      _is_int64(col)
+      for col in (noteIdCol, tweetIdCol, ratingNoteCol, ratingRaterCol, ratingMillisCol)
+    )
+    or not noteIdCol.is_unique
+  ):
+    return None
+  raterArr = ratingRaterCol.to_numpy()
+  maxRater = int(raterArr.max())
+  if int(raterArr.min()) < 0 or maxRater > 20_000_000:
+    return None
+  ratingNoteArr = ratingNoteCol.to_numpy()
+  ratingMillisArr = ratingMillisCol.to_numpy()
+  n = len(raterArr)
+
+  # Note lookup tables: notes sorted by noteId, and the rank of each note in (tweet, noteId) order.
+  noteIdArr = noteIdCol.to_numpy()
+  noteOrder = np.argsort(noteIdArr, kind="stable")
+  sortedNoteIds = noteIdArr[noteOrder]
+  sortedTweetIds = tweetIdCol.to_numpy()[noteOrder]
+  numNotes = len(sortedNoteIds)
+  lastPos = numNotes - 1
+  _, tweetCodeOfNote = np.unique(sortedTweetIds, return_inverse=True)
+  tweetCodeOfNote = tweetCodeOfNote.reshape(-1).astype(np.int64, copy=False)
+  rankOrder = np.lexsort((sortedNoteIds, tweetCodeOfNote))
+  noteRank = np.empty(numNotes, dtype=np.int32)
+  noteRank[rankOrder] = np.arange(numNotes, dtype=np.int32)
+  rankTweetCode = tweetCodeOfNote[rankOrder]
+  noteHasTweet = sortedTweetIds != -1
+
+  # Per-rating note rank, or -1 when the rating is dropped.
+  rowRank = np.empty(n, dtype=np.int32)
+  numValid = 0
+  for start in range(0, n, _ROW_CHUNK):
+    end = min(start + _ROW_CHUNK, n)
+    rowNotes = ratingNoteArr[start:end]
+    pos = np.searchsorted(sortedNoteIds, rowNotes)
+    np.minimum(pos, lastPos, out=pos)
+    ok = sortedNoteIds[pos] == rowNotes
+    ok &= noteHasTweet[pos]
+    chunkRank = noteRank[pos]
+    chunkRank[~ok] = -1
+    rowRank[start:end] = chunkRank
+    numValid += int(np.count_nonzero(ok))
+  del pos, ok, chunkRank, rowNotes
+
+  # Distinct (tweet, rater) pairs: N and the number of distinct tweets per rater.
+  pairKeys = np.empty(numValid, dtype=np.uint64)
+  written = 0
+  for start in range(0, n, _ROW_CHUNK):
+    end = min(start + _ROW_CHUNK, n)
+    chunkRank = rowRank[start:end]
+    valid = chunkRank >= 0
+    keys = rankTweetCode[chunkRank[valid]].astype(np.uint64) << np.uint64(32)
+    keys |= raterArr[start:end][valid].astype(np.uint64)
+    pairKeys[written : written + len(keys)] = keys
+    written += len(keys)
+  assert written == numValid
+  pairKeys.sort()
+  N = 0
+  raterTotals = np.zeros(maxRater + 1, dtype=np.int64)
+  idMask = np.uint64(_ID_MASK)
+  for start in range(0, numValid, _ROW_CHUNK):
+    end = min(start + _ROW_CHUNK, numValid)
+    seg = pairKeys[start:end]
+    first = np.empty(len(seg), dtype=bool)
+    first[0] = True if start == 0 else bool(seg[0] != pairKeys[start - 1])
+    first[1:] = seg[1:] != seg[:-1]
+    uniqueKeys = seg[first]
+    N += len(uniqueKeys)
+    raterTotals += np.bincount((uniqueKeys & idMask).astype(np.int64), minlength=maxRater + 1)
+  del pairKeys
+  gc.collect()
+
+  eligibleRater = (raterTotals >= minUniquePosts) & (raterTotals > 0)
+  eligibleIds = np.flatnonzero(eligibleRater)
+  raterTotalsDict = dict(zip(eligibleIds.tolist(), raterTotals[eligibleIds].tolist()))
+
+  # Drop ratings from ineligible raters and count the remaining ratings per note rank.
+  rankCounts = np.zeros(numNotes, dtype=np.int64)
+  for start in range(0, n, _ROW_CHUNK):
+    end = min(start + _ROW_CHUNK, n)
+    chunkRank = rowRank[start:end]
+    chunkRank[~eligibleRater[raterArr[start:end]]] = -1
+    rankCounts += np.bincount(chunkRank[chunkRank >= 0], minlength=numNotes)
+  rankStarts = np.zeros(numNotes + 1, dtype=np.int64)
+  np.cumsum(rankCounts, out=rankStarts[1:])
+  numRows = int(rankStarts[-1])
+
+  # Group boundaries in the sorted layout.
+  presentRanks = np.flatnonzero(rankCounts > 0)
+  presentStarts = rankStarts[presentRanks]
+  presentTweets = rankTweetCode[presentRanks]
+  firstOfTweet = np.empty(len(presentRanks), dtype=bool)
+  if len(presentRanks) > 0:
+    firstOfTweet[0] = True
+    firstOfTweet[1:] = presentTweets[1:] != presentTweets[:-1]
+  note_bounds = np.append(presentStarts, numRows)
+  tweet_bounds = np.append(presentStarts[firstOfTweet], numRows)
+
+  # Fill the sorted arrays one contiguous range of note ranks at a time.
+  times = np.empty(numRows, dtype=np.int64)
+  raters = np.empty(numRows, dtype=np.int64)
+  rankLo = 0
+  while rankLo < numNotes:
+    target = int(rankStarts[rankLo]) + _ROW_CHUNK
+    rankHi = int(np.searchsorted(rankStarts, target, side="right")) - 1
+    rankHi = min(max(rankHi, rankLo + 1), numNotes)
+    base = int(rankStarts[rankLo])
+    size = int(rankStarts[rankHi]) - base
+    if size > 0:
+      rowParts = []
+      for start in range(0, n, _ROW_CHUNK):
+        end = min(start + _ROW_CHUNK, n)
+        chunkRank = rowRank[start:end]
+        rows = np.flatnonzero((chunkRank >= rankLo) & (chunkRank < rankHi))
+        if len(rows) > 0:
+          rows += start
+          rowParts.append(rows)
+      rows = rowParts[0] if len(rowParts) == 1 else np.concatenate(rowParts)
+      del rowParts
+      assert len(rows) == size
+      partTimes = ratingMillisArr[rows]
+      order = np.lexsort((partTimes, rowRank[rows]))
+      times[base : base + size] = partTimes[order]
+      raters[base : base + size] = raterArr[rows[order]]
+      del rows, partTimes, order
+    rankLo = rankHi
+  del rowRank
+  gc.collect()
+  return tweet_bounds, note_bounds, times, raters, raterTotalsDict, N
 
 
 class PostSelectionSimilarity:
@@ -507,11 +800,82 @@ class PostSelectionSimilarity:
     windowMillis: int = 1000 * 60 * 20,
   ):
     # Compute rater affinity and writer coverage.  Apply thresholds to identify linked pairs.
-    helpfulRatings = ratings[ratings[c.helpfulnessLevelKey] == c.helpfulValueTsv]
-    self.affinityAndCoverage = self.compute_affinity_and_coverage(helpfulRatings, notes, [1, 5, 20])
+    affinityLatencyMins = [1, 5, 20]
+    helpfulMask = ratings[c.helpfulnessLevelKey] == c.helpfulValueTsv
+    # Only ratings within the largest latency window of a known note contribute to affinity
+    # and coverage, so select those rows from the three needed columns directly.
+    helpfulRatings = _select_ratings_within_note_latency(
+      ratings, notes, helpfulMask, 1000 * 60 * max(affinityLatencyMins)
+    )
+    if helpfulRatings is None:
+      helpfulRatings = pd.DataFrame(
+        {
+          col: ratings[col][helpfulMask]
+          for col in [c.raterParticipantIdKey, c.noteIdKey, c.createdAtMillisKey]
+        }
+      )
+    del helpfulMask
+    self.affinityAndCoverage = self.compute_affinity_and_coverage(
+      helpfulRatings, notes, affinityLatencyMins
+    )
+    del helpfulRatings
+    gc.collect()
     self.suspectPairs = self.get_suspect_pairs(self.affinityAndCoverage)
 
     # Compute MinSim and NPMI
+    sortedInputs = _build_sorted_window_inputs(notes, ratings, minUniquePosts)
+    if sortedInputs is not None:
+      tweet_bounds, note_bounds, times, raters, raterTotalsDict, N = sortedInputs
+      del sortedInputs
+      self.pairCountsDict: Dict = _compute_filtered_pair_counts_sorted(
+        tweet_bounds=tweet_bounds,
+        note_bounds=note_bounds,
+        times=times,
+        raters=raters,
+        windowMillis=windowMillis,
+        raterTotalsDict=raterTotalsDict,
+        N=N,
+        pmiPseudocounts=pmiRegularization,
+        minSimPseudocounts=minSimPseudocounts,
+        smoothedNpmiThreshold=smoothedNpmiThreshold,
+        minimumRatingProportionThreshold=minimumRatingProportionThreshold,
+      )
+      del tweet_bounds, note_bounds, times, raters
+      gc.collect()
+    else:
+      self._compute_pair_counts_from_frames(
+        notes,
+        ratings,
+        pmiRegularization,
+        smoothedNpmiThreshold,
+        minimumRatingProportionThreshold,
+        minUniquePosts,
+        minSimPseudocounts,
+        windowMillis,
+      )
+
+    # Packed pair keys are stored as a single int64 (see _can_pack_rater_ids);
+    # downstream consumers (aggregate_into_cliques) expect (left, right) tuples.
+    # At this point the dict has been filtered down to pairs that passed
+    # PMI/minSim thresholds, so unpacking is cheap.
+    if self.pairCountsDict and not isinstance(next(iter(self.pairCountsDict)), tuple):
+      pssPairs = [(k >> 32, k & _ID_MASK) for k in self.pairCountsDict.keys()]
+    else:
+      pssPairs = list(self.pairCountsDict.keys())
+    self.suspectPairs = set(self.suspectPairs + pssPairs)
+
+  def _compute_pair_counts_from_frames(
+    self,
+    notes: pd.DataFrame,
+    ratings: pd.DataFrame,
+    pmiRegularization: int,
+    smoothedNpmiThreshold: float,
+    minimumRatingProportionThreshold: float,
+    minUniquePosts: int,
+    minSimPseudocounts: int,
+    windowMillis: int,
+  ) -> None:
+    """DataFrame-based pair counting for inputs the array-based path does not support."""
     self.ratings = _preprocess_ratings(notes, ratings)
 
     # Compute N and eligible raters before pair counting so raters with fewer
@@ -554,16 +918,6 @@ class PostSelectionSimilarity:
         smoothedNpmiThreshold=smoothedNpmiThreshold,
         minimumRatingProportionThreshold=minimumRatingProportionThreshold,
       )
-
-    # Packed pair keys are stored as a single int64 (see _can_pack_rater_ids);
-    # downstream consumers (aggregate_into_cliques) expect (left, right) tuples.
-    # At this point the dict has been filtered down to pairs that passed
-    # PMI/minSim thresholds, so unpacking is cheap.
-    if self.pairCountsDict and not isinstance(next(iter(self.pairCountsDict)), tuple):
-      pssPairs = [(k >> 32, k & _ID_MASK) for k in self.pairCountsDict.keys()]
-    else:
-      pssPairs = list(self.pairCountsDict.keys())
-    self.suspectPairs = set(self.suspectPairs + pssPairs)
 
   def _compute_window_affinity_and_coverage(
     self,
@@ -732,17 +1086,58 @@ def is_excluded_note_author(authorIds: pd.Series) -> pd.Series:
   return authorIds.astype(str).isin(c.noteAuthorIdsExcludedFromCoRatingAlgorithms)
 
 
-def apply_post_selection_similarity(notes, ratings, postSelectionSimilarityValues):
+def _log_unique_rating_count(ratings: pd.DataFrame, label: str) -> None:
+  """Log the number of distinct (noteId, rater) pairs; skipped for very large inputs."""
+  if len(ratings) > _MAX_ROWS_FOR_UNIQUE_RATING_LOG:
+    logger.info(f"Total unique ratings {label}: not computed for {len(ratings)} ratings")
+    return
+  logger.info(
+    f"Total unique ratings {label}: {len(ratings[[c.noteIdKey, c.raterParticipantIdKey]].drop_duplicates())}"
+  )
+
+
+def _select_ratings_by_position(
+  ratings: pd.DataFrame,
+  columns: List[str],
+  positions: np.ndarray,
+  consumeRatings: bool,
+) -> pd.DataFrame:
+  """Build a frame from the given row positions one column at a time, indexed by position.
+
+  With consumeRatings each column is removed from ratings as soon as it has been taken.
+  """
+  data = {}
+  # Masked integer columns that share one mask array in ratings share one in the result too.
+  takenMasks: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+  for col in columns:
+    series = ratings.pop(col) if consumeRatings else ratings[col]
+    values = series.array
+    del series
+    if isinstance(values, pd.arrays.IntegerArray):
+      mask = values._mask
+      if id(mask) not in takenMasks:
+        takenMasks[id(mask)] = (mask, mask[positions])
+      data[col] = pd.arrays.IntegerArray(values._data[positions], takenMasks[id(mask)][1])
+    else:
+      data[col] = values.take(positions)
+    del values
+  return pd.DataFrame(data, index=pd.Index(positions), copy=False)
+
+
+def apply_post_selection_similarity(
+  notes, ratings, postSelectionSimilarityValues, consumeRatings: bool = False
+):
   """
   Filters out ratings after the first on each note from raters who have high post selection similarity,
   or filters all if the note is authored by a user with the same post selection similarity value.
+
+  When consumeRatings is True the input ratings frame is emptied column by column while the
+  output is built, so the caller must not use the input frame afterwards.
   """
   inputColumns = ratings.columns.tolist()
   # Summarize input
   logger.info(f"Total ratings prior to applying post selection similarity: {len(ratings)}")
-  logger.info(
-    f"Total unique ratings before: {len(ratings[[c.noteIdKey, c.raterParticipantIdKey]].drop_duplicates())}"
-  )
+  _log_unique_rating_count(ratings, "before")
   pssSummary = (
     postSelectionSimilarityValues[[c.postSelectionValueKey, c.quasiCliqueValueKey]] > 0
   ).sum()
@@ -770,6 +1165,56 @@ def apply_post_selection_similarity(notes, ratings, postSelectionSimilarityValue
   noteAuthors = notes[[c.noteIdKey, c.noteAuthorParticipantIdKey]].rename(
     columns={c.noteAuthorParticipantIdKey: c.pssNoteAuthorKey}
   )
+  raterCol = ratings[c.raterParticipantIdKey]
+  if (
+    raterGroups[c.raterParticipantIdKey].is_unique
+    and notes[c.noteIdKey].is_unique
+    and raterGroups[c.raterParticipantIdKey].dtype == raterCol.dtype
+  ):
+    # Only ratings from raters with a group can be filtered, so the joins, sort and
+    # de-duplication run on those rows alone, tracked by their row position in ratings.
+    inGroup = raterCol.isin(raterGroups[c.raterParticipantIdKey]).to_numpy(dtype=bool)
+    groupPos = np.flatnonzero(inGroup)
+    groupRatings = pd.DataFrame(
+      {
+        c.noteIdKey: ratings[c.noteIdKey].array.take(groupPos),
+        c.raterParticipantIdKey: raterCol.array.take(groupPos),
+        c.createdAtMillisKey: ratings[c.createdAtMillisKey].array.take(groupPos),
+        _RATING_POS_KEY: groupPos,
+      }
+    )
+    del raterCol, groupPos
+    groupRatings = (
+      groupRatings.merge(raterGroups, on=c.raterParticipantIdKey, how="left")
+      .merge(noteAuthors, on=c.noteIdKey, how="left")
+      .merge(authorGroups, on=c.pssNoteAuthorKey, how="left")
+    )
+    groupRatings = groupRatings[
+      (~pd.isna(groupRatings[c.pssRaterGroupKey]))
+      & (groupRatings[c.pssRaterGroupKey] != groupRatings[c.pssAuthorGroupKey])
+    ]
+    groupRatings = groupRatings.sort_values(by=[c.noteIdKey, c.createdAtMillisKey], ascending=True)
+    groupRatings = groupRatings.drop_duplicates(
+      subset=[c.noteIdKey, c.pssRaterGroupKey], keep="first"
+    )
+
+    if len(notes) < c.minNumNotesForProdData:
+      return ratings
+
+    # Output order: retained grouped ratings (sorted), then all ungrouped ratings in input order.
+    positions = np.concatenate(
+      (groupRatings[_RATING_POS_KEY].to_numpy(dtype=np.int64), np.flatnonzero(~inGroup))
+    )
+    del inGroup, groupRatings
+    outputColumns = list(dict.fromkeys(inputColumns + [c.correlatedRaterKey]))
+    ratings = _select_ratings_by_position(ratings, outputColumns, positions, consumeRatings)
+    del positions
+    gc.collect()
+    logger.info(f"Total ratings after to applying post selection similarity: {len(ratings)}")
+    _log_unique_rating_count(ratings, "after")
+    return ratings
+  del raterCol
+
   ratingsWithPostSelectionSimilarity = (
     ratings.merge(raterGroups, on=c.raterParticipantIdKey, how="left")
     .merge(noteAuthors, on=c.noteIdKey, how="left")
@@ -804,9 +1249,7 @@ def apply_post_selection_similarity(notes, ratings, postSelectionSimilarityValue
     inplace=True,
   )
   logger.info(f"Total ratings after to applying post selection similarity: {len(ratings)}")
-  logger.info(
-    f"Total unique ratings after: {len(ratings[[c.noteIdKey, c.raterParticipantIdKey]].drop_duplicates())}"
-  )
+  _log_unique_rating_count(ratings, "after")
   return ratings
 
 

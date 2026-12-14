@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import gc
 import logging
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional
 
 from . import constants as c, incorrect_filter, scoring_rules, tag_filter
 from .scoring_rules import RuleID
@@ -83,6 +84,7 @@ def get_ratings_before_note_status_and_public_tsv(
   ratings: pd.DataFrame,
   noteStatusHistory: pd.DataFrame,
   log: bool = True,
+  columns: Optional[List[str]] = None,
 ) -> pd.DataFrame:
   """Determine which ratings are made before note's most recent non-NMR status,
   and before we could've released any information in the public TSV (48 hours after note creation).
@@ -148,13 +150,20 @@ def get_ratings_before_note_status_and_public_tsv(
     .head(_maxHistoricalValidRatings)
   )[[c.raterParticipantIdKey, c.noteIdKey]].merge(ratingsWithNoteLabelInfo)
 
-  ratingsBeforeStatusNewNotes = ratingsWithNoteLabelInfo[
-    (
-      np.invert(noteCreatedBeforeNoteStatusHistory)
-      & ratingsWithNoteLabelInfo[c.ratingCreatedBeforePublicTSVReleasedKey]
-      & ratingsWithNoteLabelInfo[c.ratingCreatedBeforeMostRecentNMRLabelKey]
-    )
-  ]
+  newNotesMask = (
+    np.invert(noteCreatedBeforeNoteStatusHistory)
+    & ratingsWithNoteLabelInfo[c.ratingCreatedBeforePublicTSVReleasedKey]
+    & ratingsWithNoteLabelInfo[c.ratingCreatedBeforeMostRecentNMRLabelKey]
+  )
+  numRatingsWithNoteLabelInfo = len(ratingsWithNoteLabelInfo)
+  if columns is not None:
+    # Restrict both parts to the requested columns before selecting rows and concatenating.
+    first5RatingsOldNotes = first5RatingsOldNotes[columns]
+    ratingsWithNoteLabelInfo = ratingsWithNoteLabelInfo[columns]
+    gc.collect()
+  ratingsBeforeStatusNewNotes = ratingsWithNoteLabelInfo[newNotesMask]
+  del ratingsWithNoteLabelInfo, newNotesMask
+  gc.collect()
 
   combinedRatingsBeforeStatus = pd.concat([ratingsBeforeStatusNewNotes, first5RatingsOldNotes])
 
@@ -166,7 +175,7 @@ def get_ratings_before_note_status_and_public_tsv(
       f"Total ratings created before statuses: {len(combinedRatingsBeforeStatus)}, including {len(ratingsBeforeStatusNewNotes)} post-tombstones and {len(first5RatingsOldNotes)} pre-tombstones."
     )
 
-  assert len(combinedRatingsBeforeStatus) <= len(ratingsWithNoteLabelInfo)
+  assert len(combinedRatingsBeforeStatus) <= numRatingsWithNoteLabelInfo
   return combinedRatingsBeforeStatus
 
 
@@ -187,7 +196,10 @@ def get_ratings_with_scores(
       pd.DataFrame: binaryRatingsOnNotesWithStatusLabels Binary ratings with status labels
   """
   ratingsBeforeNoteStatus = get_ratings_before_note_status_and_public_tsv(
-    ratings, noteStatusHistory, log
+    ratings,
+    noteStatusHistory,
+    log,
+    columns=[c.raterParticipantIdKey, c.helpfulNumKey, c.noteIdKey, c.createdAtMillisKey],
   )
 
   ratingsWithScores = ratingsBeforeNoteStatus[
@@ -323,9 +335,15 @@ def compute_note_stats(ratings: pd.DataFrame, noteStatusHistory: pd.DataFrame) -
       - timedelta(days=c.emergingWriterDays)
     ).timestamp()
   )
-  ratingsToUse = pd.DataFrame(
-    ratings[[c.noteIdKey] + c.helpfulTagsTSVOrder + c.notHelpfulTagsTSVOrder]
-  )
+  # Sums are taken over a few columns at a time.  Every partial result is indexed by the same
+  # sorted noteIds, so joining them side by side equals one groupby over all columns.
+  tagCols = c.helpfulTagsTSVOrder + c.notHelpfulTagsTSVOrder
+  tagColsPerGroupby = 4
+  noteStatsParts = [
+    ratings[[c.noteIdKey] + tagCols[start : start + tagColsPerGroupby]].groupby(c.noteIdKey).sum()
+    for start in range(0, len(tagCols), tagColsPerGroupby)
+  ]
+  ratingsToUse = pd.DataFrame(ratings[[c.noteIdKey]])
   ratingsToUse.loc[:, c.numRatingsKey] = 1
   ratingsToUse.loc[:, c.numPopulationSampledRatingsKey] = 0
   ratingsToUse.loc[
@@ -334,7 +352,10 @@ def compute_note_stats(ratings: pd.DataFrame, noteStatusHistory: pd.DataFrame) -
   ] = 1
   ratingsToUse.loc[:, c.numRatingsLast28DaysKey] = False
   ratingsToUse.loc[ratings[c.createdAtMillisKey] > last28Days, c.numRatingsLast28DaysKey] = True
-  noteStats = ratingsToUse.groupby(c.noteIdKey).sum()
+  noteStatsParts.append(ratingsToUse.groupby(c.noteIdKey).sum())
+  del ratingsToUse
+  noteStats = pd.concat(noteStatsParts, axis=1)
+  del noteStatsParts
 
   noteStats = noteStats.merge(
     noteStatusHistory[
@@ -380,8 +401,13 @@ def get_note_counts_by_rater_sign(raterModelOutput, ratings):
   )
 
   mergedRatings = ratingsToUse.merge(raterModelOutputToUse, on=c.raterParticipantIdKey)
+  del ratingsToUse
   origLength = len(mergedRatings)
-  mergedRatings = mergedRatings[mergedRatings[c.internalRaterFactor1Key].notna()]
+  hasFactor = mergedRatings[c.internalRaterFactor1Key].notna()
+  # Selecting with an all-True mask would only duplicate the frame.
+  if not hasFactor.all():
+    mergedRatings = mergedRatings[hasFactor]
+  del hasFactor
   logger.info(
     f"dropped {origLength - len(mergedRatings)} out of {origLength} ratings due to NaN factor."
   )

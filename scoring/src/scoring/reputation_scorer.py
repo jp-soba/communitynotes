@@ -118,7 +118,12 @@ class ReputationScorer(Scorer):
     if self._seed is not None:
       logger.info(f"seeding with {self._seed}")
       torch.manual_seed(self._seed)
-    ratings = filter_ratings(ratings, self._minNumRatingsPerRater, self._minNumRatersPerNote)
+    # The reputation model only reads the note and rater IDs and helpfulNum.
+    ratings = filter_ratings(
+      ratings[[c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]],
+      self._minNumRatingsPerRater,
+      self._minNumRatersPerNote,
+    )
     # Calculate initialization factors if necessary
     noteParamsInit = None
     raterParamsInit = None
@@ -174,7 +179,12 @@ class ReputationScorer(Scorer):
     if self._seed is not None:
       logger.info(f"seeding with {self._seed}")
       torch.manual_seed(self._seed)
-    ratings = filter_ratings(ratings, self._minNumRatingsPerRater, self._minNumRatersPerNote)
+    # The reputation model only reads the note and rater IDs and helpfulNum.
+    ratings = filter_ratings(
+      ratings[[c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]],
+      self._minNumRatingsPerRater,
+      self._minNumRatersPerNote,
+    )
     if len(ratings) == 0:
       raise EmptyRatingException()
 

@@ -77,7 +77,8 @@ def compute_empirical_prior_df(
 
   # compute sign counts for bins, limit to notes within a certain range
   signCounts = (
-    ratingsWithFactors.assign(
+    ratingsWithFactors[[c.noteIdKey]]
+    .assign(
       neg=ratingsWithFactors[c.internalRaterFactor1Key] < 0,
       pos=ratingsWithFactors[c.internalRaterFactor1Key] > 0,
     )
@@ -95,6 +96,7 @@ def compute_empirical_prior_df(
   candidateIds = signCounts[candidateMask].index
 
   candidates = ratingsWithFactors[ratingsWithFactors[c.noteIdKey].isin(candidateIds)]
+  del ratingsWithFactors, signCounts
 
   # build count matrix only for candidates
   countDf = (
@@ -533,6 +535,8 @@ class GaussianScorer(Scorer):
       )
     else:
       scoringRatings = ratingsForTrainingWithFactors
+      if len(scoringRatings.columns) > len(neededCols) + 1:
+        scoringRatings = scoringRatings[neededCols]
 
     assert (
       scoringRatings[c.internalRaterFactor1Key].isna().sum() == 0
@@ -582,52 +586,91 @@ class GaussianScorer(Scorer):
     numNotes = len(uniqueNotes)
     ratingCounts = np.bincount(noteIndices, minlength=numNotes).astype(np.float32)
 
-    # Compute kernel weights
-    raterExpanded = raterFactors[:, None]
+    # Kernel weights are an (numRatings, numQuantiles) matrix, so they are built for a bounded
+    # block of ratings at a time.  Per-note totals are carried across blocks by feeding the running
+    # float64 totals to np.bincount ahead of the block's rows, which keeps the accumulation order
+    # per note identical to a single np.bincount over all ratings.
     centers = quantileArray[None, :]
-    distances = np.abs(raterExpanded - centers)
-    kernelWeights = self._gaussian_kernel(distances, isCrh=isCrh).astype(np.float32)
+    numRatings = len(noteIndices)
+    blockRows = max(1, (1 << 26) // max(1, numQuantiles))
+    noteRange = np.arange(numNotes, dtype=noteIndices.dtype)
+    baseTotals = np.zeros((numNotes, numQuantiles), dtype=np.float64)
+    raterWeightTotals = np.zeros((numNotes, numQuantiles), dtype=np.float64)
+    raterValueTotals = np.zeros((numNotes, numQuantiles), dtype=np.float64)
 
-    # Normalize rows
-    if params.normalize:
-      rowSums = kernelWeights.sum(axis=1, keepdims=True)
-      weights = kernelWeights / rowSums
-    else:
-      weights = kernelWeights
-
-    # Base total weights for insufficient check
-    totalBaseWeights = np.empty((numNotes, numQuantiles), dtype=np.float32)
-    for quantileIndex in range(numQuantiles):
-      totalBaseWeights[:, quantileIndex] = np.bincount(
-        noteIndices, weights=weights[:, quantileIndex], minlength=numNotes
-      )
-    insufficientData = (totalBaseWeights < params.weightLim).any(axis=1)
-
-    # Adjust weights for negative ratings
+    # Variance factors for negative ratings, aligned with uniqueNotes
     negMask = helpfulScores == 0
-    if negMask.any():
+    hasNeg = bool(negMask.any())
+    if hasNeg:
       notHelpfulVariances = notHelpfulVariances.reindex(uniqueNotes, fill_value=1.0)
-      varianceFactors = np.where(
-        np.isnan(notHelpfulVariances[noteIds]), 1.0, notHelpfulVariances[noteIds]
-      )
-      weights[negMask] *= varianceFactors[negMask][:, np.newaxis]
+      noteVarianceFactors = notHelpfulVariances.to_numpy()
 
-    weights[negMask] *= params.negWeight
+    for start in range(0, numRatings, blockRows):
+      end = min(start + blockRows, numRatings)
+      blockIndices = noteIndices[start:end]
+      binIndices = np.concatenate([noteRange, blockIndices])
 
-    # Rater total weights (post-neg adjustment)
-    totalRaterWeights = np.empty((numNotes, numQuantiles), dtype=np.float32)
-    for quantileIndex in range(numQuantiles):
-      totalRaterWeights[:, quantileIndex] = np.bincount(
-        noteIndices, weights=weights[:, quantileIndex], minlength=numNotes
-      )
+      # Compute kernel weights
+      distances = np.abs(raterFactors[start:end, None] - centers)
+      kernelWeights = self._gaussian_kernel(distances, isCrh=isCrh).astype(np.float32)
+      del distances
 
-    # Rater values and totals
-    weightedRaterValues = weights * helpfulScores[:, None]
-    totalRaterValues = np.empty((numNotes, numQuantiles), dtype=np.float32)
-    for quantileIndex in range(numQuantiles):
-      totalRaterValues[:, quantileIndex] = np.bincount(
-        noteIndices, weights=weightedRaterValues[:, quantileIndex], minlength=numNotes
-      )
+      # Normalize rows
+      if params.normalize:
+        rowSums = kernelWeights.sum(axis=1, keepdims=True)
+        weights = kernelWeights / rowSums
+        del rowSums
+      else:
+        weights = kernelWeights
+      del kernelWeights
+
+      # Base total weights for insufficient check
+      for quantileIndex in range(numQuantiles):
+        baseTotals[:, quantileIndex] = np.bincount(
+          binIndices,
+          weights=np.concatenate([baseTotals[:, quantileIndex], weights[:, quantileIndex]]),
+          minlength=numNotes,
+        )
+
+      # Adjust weights for negative ratings
+      blockNegMask = negMask[start:end]
+      if hasNeg:
+        blockVariances = noteVarianceFactors[blockIndices]
+        varianceFactors = np.where(np.isnan(blockVariances), 1.0, blockVariances)
+        weights[blockNegMask] *= varianceFactors[blockNegMask][:, np.newaxis]
+        del blockVariances, varianceFactors
+
+      weights[blockNegMask] *= params.negWeight
+
+      # Rater total weights (post-neg adjustment)
+      for quantileIndex in range(numQuantiles):
+        raterWeightTotals[:, quantileIndex] = np.bincount(
+          binIndices,
+          weights=np.concatenate([raterWeightTotals[:, quantileIndex], weights[:, quantileIndex]]),
+          minlength=numNotes,
+        )
+
+      # Rater values and totals
+      weightedRaterValues = weights * helpfulScores[start:end, None]
+      del weights
+      for quantileIndex in range(numQuantiles):
+        raterValueTotals[:, quantileIndex] = np.bincount(
+          binIndices,
+          weights=np.concatenate(
+            [raterValueTotals[:, quantileIndex], weightedRaterValues[:, quantileIndex]]
+          ),
+          minlength=numNotes,
+        )
+      del weightedRaterValues, binIndices
+
+    totalBaseWeights = baseTotals.astype(np.float32)
+    del baseTotals
+    insufficientData = (totalBaseWeights < params.weightLim).any(axis=1)
+    del totalBaseWeights
+    totalRaterWeights = raterWeightTotals.astype(np.float32)
+    del raterWeightTotals
+    totalRaterValues = raterValueTotals.astype(np.float32)
+    del raterValueTotals, negMask
 
     # Compute note priors using average of helpful rater factors - NH rater factors
     originalHelpful = scoringRatings[c.helpfulNumKey].values.astype(np.float32)
@@ -674,7 +717,8 @@ class GaussianScorer(Scorer):
 
     # Ensure notes with fewer than 3 ratings on each side get 0.1 smoothing
     signCounts = (
-      scoringRatings.assign(
+      scoringRatings[[c.noteIdKey]]
+      .assign(
         neg=scoringRatings[c.internalRaterFactor1Key] < 0,
         pos=scoringRatings[c.internalRaterFactor1Key] > 0,
       )
@@ -792,18 +836,26 @@ class GaussianScorer(Scorer):
       right_on=c.raterParticipantIdKey,
       how="inner",
     )
-    # Dedup against existing ratings via MultiIndex.isin on two narrow columns
-    # only (no full-frame copy, no left-merge with NaN dtype side effects).
-    existingIndex = pd.MultiIndex.from_arrays(
-      [
-        ratingsForTrainingWithFactors[c.noteIdKey].values,
-        ratingsForTrainingWithFactors[c.raterParticipantIdKey].values,
+    # Dedup against existing ratings on the (noteId, raterParticipantId) pair.  With integer ids
+    # and one candidate row per note the pairs are matched block-wise by binary search over the
+    # candidate notes; otherwise MultiIndex.isin over two narrow columns is used.
+    blockwise = self._can_match_pairs_blockwise(candidate, ratingsForTrainingWithFactors)
+    if blockwise:
+      candidate = candidate.loc[
+        ~self._candidate_pairs_in_ratings(candidate, ratingsForTrainingWithFactors)
       ]
-    )
-    candidateIndex = pd.MultiIndex.from_arrays(
-      [candidate[c.noteIdKey].values, candidate[c.raterParticipantIdKey].values]
-    )
-    candidate = candidate.loc[~candidateIndex.isin(existingIndex)]
+    else:
+      existingIndex = pd.MultiIndex.from_arrays(
+        [
+          ratingsForTrainingWithFactors[c.noteIdKey].values,
+          ratingsForTrainingWithFactors[c.raterParticipantIdKey].values,
+        ]
+      )
+      candidateIndex = pd.MultiIndex.from_arrays(
+        [candidate[c.noteIdKey].values, candidate[c.raterParticipantIdKey].values]
+      )
+      candidate = candidate.loc[~candidateIndex.isin(existingIndex)]
+      del existingIndex, candidateIndex
     candidate = candidate[[c.noteIdKey, c.raterParticipantIdKey, c.internalRaterFactor1Key]].copy()
     # Match dtypes of the ratings frame so concat does not upcast.
     helpfulDtype = ratingsForTrainingWithFactors[c.helpfulNumKey].dtype
@@ -814,15 +866,93 @@ class GaussianScorer(Scorer):
       [c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey, c.internalRaterFactor1Key]
     ]
     # Guardrail: no candidate row should overlap an existing (note, rater) pair.
-    assert (
-      candidate.merge(
+    if blockwise:
+      numOverlapping = int(
+        self._candidate_pairs_in_ratings(candidate, ratingsForTrainingWithFactors).sum()
+      )
+    else:
+      numOverlapping = candidate.merge(
         ratingsForTrainingWithFactors[[c.noteIdKey, c.raterParticipantIdKey]],
         on=[c.noteIdKey, c.raterParticipantIdKey],
         how="inner",
       ).shape[0]
-      == 0
-    ), "author HELPFUL rows must not duplicate existing ratings"
+    assert numOverlapping == 0, "author HELPFUL rows must not duplicate existing ratings"
     return candidate.reset_index(drop=True)
+
+  @staticmethod
+  def _can_match_pairs_blockwise(candidate: pd.DataFrame, ratings: pd.DataFrame) -> bool:
+    """Return True if (noteId, raterParticipantId) pairs of candidate can be matched against
+    ratings with _candidate_pairs_in_ratings: all ids are non-null integers and candidate has
+    at most one row per note."""
+    for df in (candidate, ratings):
+      for col in (c.noteIdKey, c.raterParticipantIdKey):
+        if not pd.api.types.is_integer_dtype(df[col].dtype) or df[col].isna().any():
+          return False
+    return bool(candidate[c.noteIdKey].is_unique)
+
+  @staticmethod
+  def _candidate_pairs_in_ratings(
+    candidate: pd.DataFrame, ratings: pd.DataFrame, blockRows: int = 1 << 24
+  ) -> np.ndarray:
+    """Return a boolean array with one entry per candidate row which is True when the
+    candidate (noteId, raterParticipantId) pair occurs in ratings.
+
+    Requires _can_match_pairs_blockwise(candidate, ratings).
+    """
+    present = np.zeros(len(candidate), dtype=bool)
+    if len(candidate) == 0:
+      return present
+    candidateNotes = candidate[c.noteIdKey].to_numpy(dtype=np.int64)
+    candidateRaters = candidate[c.raterParticipantIdKey].to_numpy(dtype=np.int64)
+    order = np.argsort(candidateNotes, kind="stable")
+    sortedNotes = candidateNotes[order]
+    sortedRaters = candidateRaters[order]
+    ratingNotes = ratings[c.noteIdKey]
+    ratingRaters = ratings[c.raterParticipantIdKey]
+    for start in range(0, len(ratings), blockRows):
+      blockNotes = ratingNotes.iloc[start : start + blockRows].to_numpy(dtype=np.int64)
+      blockRaters = ratingRaters.iloc[start : start + blockRows].to_numpy(dtype=np.int64)
+      positions = np.searchsorted(sortedNotes, blockNotes)
+      positions[positions == len(sortedNotes)] = 0
+      matched = (sortedNotes[positions] == blockNotes) & (sortedRaters[positions] == blockRaters)
+      present[order[positions[matched]]] = True
+    return present
+
+  @staticmethod
+  def _attach_rater_factors(
+    ratingsForTraining: pd.DataFrame, prescoringRaterModelOutput: pd.DataFrame
+  ) -> pd.DataFrame:
+    """Return ratings joined with each rater's factor (inner join on raterParticipantId).
+
+    When rater ids are unique non-null integers and every rating has a matching rater, the join
+    keeps every rating once in its existing order, so the result is assembled from the existing
+    noteId, raterParticipantId and helpfulNum column arrays plus one looked-up factor column.
+    Otherwise a regular merge carrying all rating columns is returned.
+    """
+    raterFactors = prescoringRaterModelOutput[[c.raterParticipantIdKey, c.internalRaterFactor1Key]]
+    factorRaters = raterFactors[c.raterParticipantIdKey]
+    ratingRaters = ratingsForTraining[c.raterParticipantIdKey]
+    if (
+      len(ratingsForTraining) > 0
+      and pd.api.types.is_integer_dtype(ratingRaters.dtype)
+      and pd.api.types.is_integer_dtype(factorRaters.dtype)
+      and not ratingRaters.isna().any()
+      and not factorRaters.isna().any()
+      and factorRaters.is_unique
+    ):
+      positions = pd.Index(factorRaters.to_numpy(dtype=np.int64)).get_indexer(
+        ratingRaters.to_numpy(dtype=np.int64)
+      )
+      if positions.min() >= 0:
+        data = {
+          col: ratingsForTraining[col].array
+          for col in [c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]
+        }
+        data[c.internalRaterFactor1Key] = raterFactors[c.internalRaterFactor1Key].array.take(
+          positions
+        )
+        return pd.DataFrame(data, copy=False)
+    return ratingsForTraining.merge(raterFactors, on=c.raterParticipantIdKey)
 
   def _calculate_gaussian_scores(
     self,
@@ -843,9 +973,8 @@ class GaussianScorer(Scorer):
     Returns:
         noteParams (pd.DataFrame)
     """
-    ratingsForTrainingWithFactors = ratingsForTraining.merge(
-      prescoringRaterModelOutput[[c.raterParticipantIdKey, c.internalRaterFactor1Key]],
-      on=c.raterParticipantIdKey,
+    ratingsForTrainingWithFactors = self._attach_rater_factors(
+      ratingsForTraining, prescoringRaterModelOutput
     )
     assert (
       ratingsForTrainingWithFactors.shape[0] == ratingsForTraining.shape[0]
@@ -951,7 +1080,19 @@ class GaussianScorer(Scorer):
 
     # Removes ratings where either the note did not receive enough ratings
     with self.time_block("Prepare ratings"):
-      ratingsForTraining = self._prepare_data_for_scoring(ratings, final=True)
+      # Model fitting reads only the id, label and low diligence tag columns, so the training
+      # frame is restricted to those unless intermediate state is retained for inspection.
+      trainingCols = [
+        c.noteIdKey,
+        c.raterParticipantIdKey,
+        c.helpfulNumKey,
+        c.notHelpfulIncorrectTagKey,
+        c.notHelpfulIrrelevantSourcesTagKey,
+        c.notHelpfulSourcesMissingOrUnreliableTagKey,
+      ]
+      ratingsForTraining = self._prepare_data_for_scoring(
+        ratings if self._saveIntermediateState else ratings[trainingCols], final=True
+      )
     if self._saveIntermediateState:
       self.ratingsForTraining = ratingsForTraining
 
@@ -1348,6 +1489,8 @@ class GaussianScorer(Scorer):
       empiricalTotals=empiricalTotals,
       empiricalCurves=empiricalCurves,
     )
+    del uncorrelatedRatings
+    gc.collect()
     logger.info(
       f"noteScoresNoCorrelated Summary {self.get_name()}: length ({len(noteScoresNoCorrelated)}), cols ({', '.join(noteScoresNoCorrelated.columns)})"
     )
@@ -1387,6 +1530,8 @@ class GaussianScorer(Scorer):
         empiricalTotals=empiricalTotals,
         empiricalCurves=empiricalCurves,
       )
+      del populationSampledRatings
+      gc.collect()
       logger.info(
         f"noteScoresPopulationSampled Summary {self.get_name()}: length ({len(noteScoresPopulationSampled)}), cols ({', '.join(noteScoresPopulationSampled.columns)})"
       )
@@ -1449,10 +1594,26 @@ class GaussianScorer(Scorer):
       )
 
       ## TODO: refactor this logic to compute 2nd round ratings out so score_final doesn't need to be overridden and duplicated.
+      # Ratings from raters present in userScores.  With unique integer rater ids the inner
+      # join keeps each matching rating exactly once, so it is expressed as a row filter.
+      finalRoundRaterRatings = ratings[[c.raterParticipantIdKey, c.noteIdKey]]
+      if (
+        pd.api.types.is_integer_dtype(finalRoundRaterRatings[c.raterParticipantIdKey].dtype)
+        and pd.api.types.is_integer_dtype(userScores[c.raterParticipantIdKey].dtype)
+        and not userScores[c.raterParticipantIdKey].isna().any()
+        and userScores[c.raterParticipantIdKey].is_unique
+      ):
+        finalRoundRaterRatings = finalRoundRaterRatings[
+          finalRoundRaterRatings[c.raterParticipantIdKey].isin(
+            userScores[c.raterParticipantIdKey].to_numpy(dtype=np.int64)
+          )
+        ]
+      else:
+        finalRoundRaterRatings = finalRoundRaterRatings.merge(
+          userScores[[c.raterParticipantIdKey]], on=c.raterParticipantIdKey
+        )
       scoredNoteFinalRoundRatings = (
-        ratings[[c.raterParticipantIdKey, c.noteIdKey]]
-        .merge(userScores[[c.raterParticipantIdKey]], on=c.raterParticipantIdKey)
-        .groupby(c.noteIdKey)
+        finalRoundRaterRatings.groupby(c.noteIdKey)
         .agg("count")
         .reset_index()
         .rename(columns={c.raterParticipantIdKey: c.numFinalRoundRatingsKey})

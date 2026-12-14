@@ -38,8 +38,30 @@ import numpy as np
 import pandas as pd
 
 
+_fingerprintChunkRows = 4_000_000
+
+
+def _fingerprint_non_negative_ints(values: pd.Series) -> Optional[str]:
+  """sha256 hex digest over the 8-byte big-endian encoding of each value, fed chunk by chunk.
+
+  Returns None unless the column holds only non-negative integers without missing values.
+  """
+  if not pd.api.types.is_integer_dtype(values.dtype):
+    return None
+  digest = sha256()
+  for start in range(0, len(values), _fingerprintChunkRows):
+    block = values.iloc[start : start + _fingerprintChunkRows].to_numpy()
+    if block.dtype.kind not in "iu" or (block.dtype.kind == "i" and (block < 0).any()):
+      return None
+    digest.update(block.astype(">u8").tobytes())
+  return digest.hexdigest()
+
+
 def get_df_fingerprint(df, cols):
   """Fingerprint the order of select column values within a dataframe."""
+  strs = [_fingerprint_non_negative_ints(df[col]) for col in cols]
+  if all(s is not None for s in strs):
+    return sha256(",".join(strs).encode("utf-8")).hexdigest()
   try:
     strs = [
       sha256(b"".join(map(lambda v: int(v).to_bytes(8, "big"), df[col]))).hexdigest()
@@ -731,3 +753,35 @@ def patch_pandas(main: Callable) -> Callable:
     return retVal
 
   return _inner
+
+
+def take_rows_consuming(
+  df: pd.DataFrame, selector: np.ndarray, index: Optional[pd.Index] = None
+) -> pd.DataFrame:
+  """Return the rows of df picked by selector (boolean mask or row positions), emptying df.
+
+  Columns are moved one at a time, so only one column exists twice at any moment, provided df
+  holds one block per column.  Masked integer columns that share a mask array keep sharing one
+  in the result.  The result gets `index` when given and a RangeIndex otherwise.  With a boolean
+  mask selecting every row, df itself is returned.  df must not be used afterwards otherwise.
+  """
+  if selector.dtype == np.bool_ and selector.all():
+    if index is not None:
+      df.index = index
+    return df
+  columns: Dict[str, Any] = {}
+  selectedMasks: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+  for col in list(df.columns):
+    values = df.pop(col).array
+    if isinstance(values, pd.arrays.IntegerArray):
+      mask = values._mask
+      if id(mask) not in selectedMasks:
+        selectedMasks[id(mask)] = (mask, mask[selector])
+      columns[col] = pd.arrays.IntegerArray(values._data[selector], selectedMasks[id(mask)][1])
+    else:
+      columns[col] = values[selector]
+    del values
+  result = pd.DataFrame(columns, copy=False)
+  if index is not None:
+    result.index = index
+  return result

@@ -73,7 +73,10 @@ def _get_rating_weight(
   normedRaters = _normalize_factors(raterParams, c.raterParticipantIdKey, c.internalRaterFactor1Key)
   # prune ratings to eliminate cases where the note or rater isn't included
   # and simultaneously add factor data
-  ratings = ratings.merge(normedNotes, on=c.noteIdKey, how="inner")
+  # Only the note and rater IDs are carried through the merges.
+  ratings = ratings[[c.noteIdKey, c.raterParticipantIdKey]].merge(
+    normedNotes, on=c.noteIdKey, how="inner"
+  )
   ratings = ratings.merge(normedRaters, on=c.raterParticipantIdKey, how="inner")
   # normalize impact factors
   ratings[c.ratingWeightKey] = _get_weight_from_distance(

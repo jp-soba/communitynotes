@@ -142,16 +142,22 @@ def _get_rated_after_decision(
   Returns:
     DataFrame mapping raterParticipantId to number of notes rated after status
   """
+  statusTimes = noteStatusHistory[[c.noteIdKey, c.timestampMillisOfNoteMostRecentNonNMRLabelKey]]
+  # Number of rows an inner merge of ratings with statusTimes on noteId contains.
+  totalRatingInfos = int(
+    ratings[c.noteIdKey].map(statusTimes[c.noteIdKey].value_counts()).fillna(0).sum()
+  )
+  assert totalRatingInfos == len(
+    ratings
+  ), f"assigning a status timestamp shouldn't decrease number of ratings: {totalRatingInfos} vs. {len(ratings)}"
+  logger.info("Calculating ratedAfterDecision:")
+  logger.info(f"  Total ratings: {totalRatingInfos}")
+  # Notes without a status timestamp contribute no rows below, so they are excluded from the
+  # merge itself; the remaining rows equal the full merge filtered to non-null timestamps.
   ratingInfos = ratings[[c.noteIdKey, c.raterParticipantIdKey, c.createdAtMillisKey]].merge(
-    noteStatusHistory[[c.noteIdKey, c.timestampMillisOfNoteMostRecentNonNMRLabelKey]],
+    statusTimes[~pd.isna(statusTimes[c.timestampMillisOfNoteMostRecentNonNMRLabelKey])],
     how="inner",
   )
-  assert (
-    len(ratingInfos) == len(ratings)
-  ), f"assigning a status timestamp shouldn't decrease number of ratings: {len(ratingInfos)} vs. {len(ratings)}"
-  logger.info("Calculating ratedAfterDecision:")
-  logger.info(f"  Total ratings: {len(ratingInfos)}")
-  ratingInfos = ratingInfos[~pd.isna(ratingInfos[c.timestampMillisOfNoteMostRecentNonNMRLabelKey])]
   logger.info(f"  Total ratings on notes with status: {len(ratingInfos)}")
   ratingInfos = ratingInfos[
     ratingInfos[c.createdAtMillisKey] > ratingInfos[c.timestampMillisOfNoteMostRecentNonNMRLabelKey]

@@ -1,4 +1,5 @@
 # Std libraries
+import gc
 import logging
 import os
 from typing import Dict, Iterator, List, Optional, Set, Tuple
@@ -14,6 +15,9 @@ import pandas as pd
 
 logger = logging.getLogger("birdwatch.quasi_clique_detection")
 logger.setLevel(logging.INFO)
+
+# Upper bound on generated rater pairs per pair-counting pass.
+_MAX_PAIRS_PER_PASS = 250_000_000
 
 
 def _iter_all_pairs_packed(
@@ -166,7 +170,6 @@ class QuasiCliqueDetection:
     """Return counts of how many times raters rate notes in the same way, and all ratings for raters who do so >= minAlignedRatings times."""
     # Identify ratings that are in scope.
     logger.info(f"initial rating length: {len(ratings)}")
-    ratings = ratings[[c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]]
     notes = notes[~is_excluded_note_author(notes[c.noteAuthorParticipantIdKey])][
       [c.noteIdKey, c.tweetIdKey, c.classificationKey, c.createdAtMillisKey]
     ]
@@ -190,7 +193,15 @@ class QuasiCliqueDetection:
       & (notes[c.classificationKey] == c.notesSaysTweetIsMisleadingKey)
     ][[c.noteIdKey, c.tweetIdKey]]
 
-    ratings = ratings[ratings[c.noteIdKey].isin(inScopeNotes[c.noteIdKey])]
+    # Select in-scope rows one column at a time so the full ratings frame is never copied.
+    inScopeMask = ratings[c.noteIdKey].isin(inScopeNotes[c.noteIdKey])
+    ratings = pd.DataFrame(
+      {
+        col: ratings[col][inScopeMask]
+        for col in [c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]
+      }
+    )
+    del inScopeMask
     ratings = ratings.merge(inScopeNotes, on=c.noteIdKey, how="inner")
     ratings = ratings[[c.tweetIdKey, c.noteIdKey, c.helpfulNumKey, c.raterParticipantIdKey]]
     logger.info(f"ratings on recent misleading non-deleted posts: {len(ratings)}")
@@ -250,64 +261,13 @@ class QuasiCliqueDetection:
 
     num_shards = 32 if n_rows >= 200_000 else 1
     max_workers = min(8, os.cpu_count() or 1)
-    counter = _ShardedPairCounter(num_shards=num_shards, max_workers=max_workers)
-
-    small_pairs: List[int] = []
-    max_small_buf = 1_000_000
-    max_tweet_raw = 16_000_000
-    group_ptr = 0
-
-    for t_idx in range(n_tweets):
-      t_start = int(tweet_bounds[t_idx])
-      t_end = int(tweet_bounds[t_idx + 1])
-      t_group_start = group_ptr
-      while group_ptr < n_groups and int(group_bounds[group_ptr]) < t_end:
-        group_ptr += 1
-      t_group_end = group_ptr
-
-      if t_end - t_start <= 1:
-        continue
-
-      if t_group_end - t_group_start == 1:
-        r = rater_codes[t_start:t_end]
-        n = len(r)
-        if n == 2:
-          a = int(r[0])
-          b = int(r[1])
-          assert a < b
-          small_pairs.append((a << 32) | b)
-          if len(small_pairs) >= max_small_buf:
-            counter.add(np.array(small_pairs, dtype=np.uint64))
-            small_pairs.clear()
-        else:
-          # r is already sorted ascending by lexsort; verify strictly increasing.
-          assert bool(np.all(r[1:] > r[:-1]))
-          for chunk in _iter_all_pairs_packed(r):
-            counter.add(chunk)
-      else:
-        tweet_chunks: List[np.ndarray] = []
-        tweet_raw_len = 0
-        for gi in range(t_group_start, t_group_end):
-          gs = int(group_bounds[gi])
-          ge = int(group_bounds[gi + 1])
-          if ge - gs <= 1:
-            continue
-          r = rater_codes[gs:ge]
-          assert bool(np.all(r[1:] > r[:-1]))
-          for chunk in _iter_all_pairs_packed(r):
-            tweet_chunks.append(chunk)
-            tweet_raw_len += len(chunk)
-            if tweet_raw_len >= max_tweet_raw:
-              deduped = np.unique(np.concatenate(tweet_chunks))
-              tweet_chunks = [deduped]
-              tweet_raw_len = len(deduped)
-        if tweet_chunks:
-          combined = tweet_chunks[0] if len(tweet_chunks) == 1 else np.concatenate(tweet_chunks)
-          counter.add(np.unique(combined))
-
-    if small_pairs:
-      counter.add(np.array(small_pairs, dtype=np.uint64))
-      small_pairs.clear()
+    # Pairs are counted in passes over disjoint ascending shard ranges, sized from the
+    # total number of generated pairs, so only a bounded number of pairs is held at once.
+    group_sizes = np.diff(group_bounds)
+    total_pairs = int(np.sum(group_sizes * (group_sizes - 1) // 2))
+    del group_sizes
+    num_passes = max(1, min(num_shards, -(-total_pairs // _MAX_PAIRS_PER_PASS)))
+    logger.info(f"Counting {total_pairs} rater pairs in {num_passes} passes")
 
     id_mask = np.uint64(_ID_MASK)
 
@@ -328,7 +288,75 @@ class QuasiCliqueDetection:
         cnts[keep],
       )
 
-    shard_results = counter.map_shards(_filter_shard)
+    shard_results = []
+    for pass_idx in range(num_passes):
+      shard_lo = (pass_idx * num_shards) // num_passes
+      shard_hi = ((pass_idx + 1) * num_shards) // num_passes
+      counter = _ShardedPairCounter(
+        num_shards=num_shards,
+        max_workers=max_workers,
+        active_shards=None if num_passes == 1 else (shard_lo, shard_hi),
+      )
+      small_pairs: List[int] = []
+      max_small_buf = 1_000_000
+      max_tweet_raw = 16_000_000
+      group_ptr = 0
+
+      for t_idx in range(n_tweets):
+        t_start = int(tweet_bounds[t_idx])
+        t_end = int(tweet_bounds[t_idx + 1])
+        t_group_start = group_ptr
+        while group_ptr < n_groups and int(group_bounds[group_ptr]) < t_end:
+          group_ptr += 1
+        t_group_end = group_ptr
+
+        if t_end - t_start <= 1:
+          continue
+
+        if t_group_end - t_group_start == 1:
+          r = rater_codes[t_start:t_end]
+          n = len(r)
+          if n == 2:
+            a = int(r[0])
+            b = int(r[1])
+            assert a < b
+            small_pairs.append((a << 32) | b)
+            if len(small_pairs) >= max_small_buf:
+              counter.add(np.array(small_pairs, dtype=np.uint64))
+              small_pairs.clear()
+          else:
+            # r is already sorted ascending by lexsort; verify strictly increasing.
+            assert bool(np.all(r[1:] > r[:-1]))
+            for chunk in _iter_all_pairs_packed(r):
+              counter.add(chunk)
+        else:
+          tweet_chunks: List[np.ndarray] = []
+          tweet_raw_len = 0
+          for gi in range(t_group_start, t_group_end):
+            gs = int(group_bounds[gi])
+            ge = int(group_bounds[gi + 1])
+            if ge - gs <= 1:
+              continue
+            r = rater_codes[gs:ge]
+            assert bool(np.all(r[1:] > r[:-1]))
+            for chunk in _iter_all_pairs_packed(r):
+              tweet_chunks.append(chunk)
+              tweet_raw_len += len(chunk)
+              if tweet_raw_len >= max_tweet_raw:
+                deduped = np.unique(np.concatenate(tweet_chunks))
+                tweet_chunks = [deduped]
+                tweet_raw_len = len(deduped)
+          if tweet_chunks:
+            combined = tweet_chunks[0] if len(tweet_chunks) == 1 else np.concatenate(tweet_chunks)
+            counter.add(np.unique(combined))
+
+      if small_pairs:
+        counter.add(np.array(small_pairs, dtype=np.uint64))
+        small_pairs.clear()
+      shard_results.extend(counter.map_shards(_filter_shard))
+      del counter
+      gc.collect()
+
     left_codes = np.concatenate([r[0] for r in shard_results])
     right_codes = np.concatenate([r[1] for r in shard_results])
     pair_cnts = np.concatenate([r[2] for r in shard_results]).astype(np.int64)

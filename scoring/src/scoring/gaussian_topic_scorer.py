@@ -199,9 +199,22 @@ class GaussianTopicScorer(GaussianScorer):
     posFactorRaters = userScores[userScores[c.internalRaterFactor1Key] >= 0][
       [c.raterParticipantIdKey]
     ]
-    posFactorRatings = (
-      ratings[[c.noteIdKey, c.raterParticipantIdKey]].merge(scoredNotes).merge(posFactorRaters)
-    )
+    # Ratings on scored notes, shared by the positive and negative factor counts below.
+    # With unique integer note ids the inner join keeps each matching rating exactly once, so
+    # it is expressed as a row filter.
+    scoredNoteRatings = ratings[[c.noteIdKey, c.raterParticipantIdKey]]
+    if (
+      pd.api.types.is_integer_dtype(scoredNoteRatings[c.noteIdKey].dtype)
+      and pd.api.types.is_integer_dtype(scoredNotes[c.noteIdKey].dtype)
+      and not scoredNotes[c.noteIdKey].isna().any()
+      and scoredNotes[c.noteIdKey].is_unique
+    ):
+      scoredNoteRatings = scoredNoteRatings[
+        scoredNoteRatings[c.noteIdKey].isin(scoredNotes[c.noteIdKey].to_numpy(dtype="int64"))
+      ]
+    else:
+      scoredNoteRatings = scoredNoteRatings.merge(scoredNotes)
+    posFactorRatings = scoredNoteRatings.merge(posFactorRaters)
     posFactorCounts = (
       posFactorRatings.groupby(c.noteIdKey)
       .count()
@@ -211,9 +224,8 @@ class GaussianTopicScorer(GaussianScorer):
     negFactorRaters = userScores[userScores[c.internalRaterFactor1Key] < 0][
       [c.raterParticipantIdKey]
     ]
-    negFactorRatings = (
-      ratings[[c.noteIdKey, c.raterParticipantIdKey]].merge(scoredNotes).merge(negFactorRaters)
-    )
+    negFactorRatings = scoredNoteRatings.merge(negFactorRaters)
+    del scoredNoteRatings
     negFactorCounts = (
       negFactorRatings.groupby(c.noteIdKey)
       .count()

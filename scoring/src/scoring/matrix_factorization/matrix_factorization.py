@@ -157,8 +157,18 @@ class MatrixFactorization:
       .rename(columns={0: c.noteIdKey, "index": Constants.noteIndexKey})
     )
 
-    ratingFeaturesAndLabels = noteData.merge(noteIdMap, on=c.noteIdKey)
-    ratingFeaturesAndLabels = ratingFeaturesAndLabels.merge(raterIdMap, on=c.raterParticipantIdKey)
+    # Every rating matches exactly one row of each map, so the inner merges on noteId and
+    # raterParticipantId keep all rows in their original order.  The positions looked up below
+    # equal the index columns those merges would attach.
+    noteIndexes = pd.Index(noteIdMap[c.noteIdKey]).get_indexer(noteData[c.noteIdKey])
+    raterIndexes = pd.Index(raterIdMap[c.raterParticipantIdKey]).get_indexer(
+      noteData[c.raterParticipantIdKey]
+    )
+    assert (noteIndexes >= 0).all() and (raterIndexes >= 0).all(), "ratings must match id maps"
+    columns = {col: noteData[col].array for col in noteData.columns}
+    columns[Constants.noteIndexKey] = noteIndexes.astype(np.int64, copy=False)
+    columns[Constants.raterIndexKey] = raterIndexes.astype(np.int64, copy=False)
+    ratingFeaturesAndLabels = pd.DataFrame(columns, copy=False)
 
     return noteIdMap, raterIdMap, ratingFeaturesAndLabels
 

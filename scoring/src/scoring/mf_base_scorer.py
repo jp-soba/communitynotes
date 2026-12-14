@@ -891,6 +891,9 @@ class MFBaseScorer(Scorer):
           ],
           helpfulnessScores[[c.raterParticipantIdKey, c.aboveHelpfulnessThresholdKey]],
         )
+        # ratingsForTraining is not read again below; release it ahead of the final round MF.
+        ratingsForTraining = None
+        gc.collect()
         noteParams, raterParams, globalBias = self._mfRanker.run_mf(
           ratings=finalRoundRatings[[c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]],
           noteInit=noteParamsUnfiltered[
@@ -1120,7 +1123,19 @@ class MFBaseScorer(Scorer):
 
     # Removes ratings where either the note did not receive enough ratings
     with self.time_block("Prepare ratings"):
-      ratingsForTraining = self._prepare_data_for_scoring(ratings, final=True)
+      # Training (MF, pseudoraters, diligence) only reads the IDs, helpfulNum and the diligence
+      # tags; note stats below are computed from the full-width ratings.
+      trainingCols = [
+        c.noteIdKey,
+        c.raterParticipantIdKey,
+        c.helpfulNumKey,
+        c.notHelpfulIncorrectTagKey,
+        c.notHelpfulSourcesMissingOrUnreliableTagKey,
+        c.notHelpfulIrrelevantSourcesTagKey,
+      ]
+      ratingsForTraining = self._prepare_data_for_scoring(
+        ratings if self._saveIntermediateState else ratings[trainingCols], final=True
+      )
     if self._saveIntermediateState:
       self.ratingsForTraining = ratingsForTraining
 

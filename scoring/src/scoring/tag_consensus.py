@@ -1,3 +1,4 @@
+import gc
 import logging
 from typing import Optional
 
@@ -109,9 +110,8 @@ def prepare_tag_data(
   minNumRatingsPerRater: int = 10,
   minNumRatersPerNote: int = 5,
 ):
-  ratings = allRatings.loc[
-    allRatings[c.createdAtMillisKey] >= c.lastRatingTagsChangeTimeMillis
-  ].copy()
+  # Row selection with a boolean mask returns a new frame which is safe to modify below.
+  ratings = allRatings.loc[allRatings[c.createdAtMillisKey] >= c.lastRatingTagsChangeTimeMillis]
   if len(ratings) == 0:
     return None, None
 
@@ -140,10 +140,13 @@ def prepare_tag_data(
   logger.info(f"Pre-filtering tag label breakdown {ratings.groupby(labelColName).size()}")
   logger.info(f"Number of rows with no tag label {ratings[labelColName].isnull().sum()}")
 
+  # Training only reads the note and rater IDs and the label.
+  ratings = ratings[[c.noteIdKey, c.raterParticipantIdKey, labelColName]]
+  gc.collect()
+  ratings = ratings[ratings[labelColName].notnull()]
+
   # Currently leave in raters who only made one type of rating, but can throw them out in the future.
-  ratings = process_data.filter_ratings(
-    ratings[ratings[labelColName].notnull()], minNumRatingsPerRater, minNumRatersPerNote
-  )
+  ratings = process_data.filter_ratings(ratings, minNumRatingsPerRater, minNumRatersPerNote)
 
   logger.info(f"Post-filtering tag label breakdown {ratings.groupby(labelColName).size()}")
   logger.info(f"Number of rows with no tag label {ratings[labelColName].isnull().sum()}")

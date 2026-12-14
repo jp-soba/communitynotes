@@ -145,9 +145,16 @@ def compute_general_helpfulness_scores(
       tagConsensusHarassmentAbuseNotes[c.harassmentNoteInterceptKey]
       >= minimumHarassmentScoreToPenalize
     ]
-    helpfulRatingsOnBadNotes = ratings[ratings[c.helpfulNumKey] == 1].merge(
-      filteredAbuseNotes, on=c.noteIdKey
-    )
+    if set(ratings.columns) & set(filteredAbuseNotes.columns) == {c.noteIdKey}:
+      # Only raterParticipantId is read from the ratings side of the merge result, and with no
+      # other shared column names the merge output for the selected columns is the same.
+      helpfulRatings = ratings[[c.noteIdKey, c.raterParticipantIdKey]][
+        ratings[c.helpfulNumKey] == 1
+      ]
+    else:
+      helpfulRatings = ratings[ratings[c.helpfulNumKey] == 1]
+    helpfulRatingsOnBadNotes = helpfulRatings.merge(filteredAbuseNotes, on=c.noteIdKey)
+    del helpfulRatings
 
     helpfulRatingsOnBadNotes[
       c.totalHelpfulHarassmentRatingsPenaltyKey
