@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 import json
 import textwrap
@@ -21,6 +21,20 @@ liveNoteCategoryMisleading = "M"
 liveNoteCategoryNotMisleading = "NM"
 
 noteAuthorUserId = int(1998144127482146816)
+
+REWRITER_MODEL = "grok-4.7"
+REWRITER_REASONING_EFFORT = "high"
+REWRITER_TOOLS = [{"type": "code_interpreter"}]
+REWRITER_HTTP_ATTEMPTS = 2
+REWRITER_TEMPERATURE = 0.7
+REWRITER_MAX_FIX_CALLS = 3
+REWRITER_NOTE_MAX_CHARS = 259
+REWRITER_DETAILS_MAX_CHARS = 839
+
+MAX_RETRYABLE_REJECTION_RETRIES = 5
+MAX_PRIOR_REJECTION_FEEDBACK = 3
+PRIOR_REJECTION_FEEDBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000
+PRIOR_REJECTION_SCAN_LIMIT = 10
 
 
 class RatingStatus(str, Enum):
@@ -73,6 +87,7 @@ class NoteContent:
   core_intercept: Optional[float] = None
   rating_tag_summary: Optional[dict] = None  # bucket → {tag: count}
   rating_level_summary: Optional[dict] = None  # bucket → {level: count}
+  total_ratings: Optional[int] = None
 
 
 @dataclass
@@ -91,6 +106,21 @@ class RejectionDecision:
 
 
 @dataclass
+class RejectedDraft:
+  version_id: int
+  created_at_ms: int
+  note: str
+  rejection_reason: str
+  retryable: bool
+
+
+@dataclass
+class RejectedAttempt:
+  note: str
+  reason: str
+
+
+@dataclass
 class UpdateDecision:
   should_update: bool
   update_explanation: str
@@ -104,9 +134,6 @@ class SuggestionEvaluation:
   incorporated_status: Optional[str] = None
   incorporated_explanation: Optional[str] = None
   decision_explanation: Optional[str] = None
-  post_hoc_incorporated_status: Optional[str] = None
-  post_hoc_incorporated_explanation: Optional[str] = None
-  post_hoc_decision_explanation: Optional[str] = None
 
 
 @dataclass
@@ -119,7 +146,6 @@ class NotificationInfo:
 class LiveNoteTrackingStats:
   generator_stats: dict[str, int]
   generator_failure: Optional[str] = None
-  strato_failure: Optional[str] = None
   tracking_start_ms: Optional[int] = None
   tracking_end_ms: Optional[int] = None
   intended_failure: bool = False
@@ -148,6 +174,28 @@ class Evaluation:
   claim_opinion_model_score: Optional[float] = None
 
 
+class GrokCallType(str, Enum):
+  GENERATION = "GENERATION"
+  GENERATION_WITH_MEDIA = "GENERATION_WITH_MEDIA"
+  UPDATE_DECIDER = "UPDATE_DECIDER"
+  CANDIDATE_REJECTOR = "CANDIDATE_REJECTOR"
+  GROK_REJECTOR = "GROK_REJECTOR"
+  MEDIA_ELIGIBILITY = "MEDIA_ELIGIBILITY"
+  MEDIA_POST_ANALYSIS = "MEDIA_POST_ANALYSIS"
+  MEDIA_SOURCE_ANALYSIS = "MEDIA_SOURCE_ANALYSIS"
+  MEDIA_COMPARISON = "MEDIA_COMPARISON"
+  REWRITER = "REWRITER"
+
+
+@dataclass
+class GrokCallTrace:
+  trace_id: str
+  call_type: GrokCallType
+  subject: Optional[str] = None  # e.g. the source URL of a per-URL media call
+  from_cache: bool = False  # trace_id is the earlier call whose cached result was reused
+  usage: Optional[dict] = None
+
+
 @dataclass
 class LiveNoteVersion:
   live_note_classification: str
@@ -170,17 +218,33 @@ class LiveNoteVersion:
   parsed_sources: Optional[list[Source]] = None
   num_rejector_samples: int = 0
   evaluation: Optional[Evaluation] = None
+  grok_call_traces: Optional[list[GrokCallTrace]] = None
+  rewriter_result: Optional["LiveNoteRewriterResult"] = None
+
+
+@dataclass
+class LiveNoteRewriterResult:
+  model: Optional[str] = None
+  used_rewrite: bool = False
+  research_note: Optional[str] = None
+  research_details: Optional[str] = None
+  fallback_reason: Optional[str] = None
+  misleadingness_classification: Optional[str] = None
 
 
 @dataclass
 class LiveNoteGenerationResult:
   live_note_version: Optional[LiveNoteVersion]
   tracking_stats: LiveNoteTrackingStats
+  rejected_attempt_versions: list[LiveNoteVersion] = field(default_factory=list)
 
 
 class MediaMatchVerdict(Enum):
   YES = "YES"
   NO = "NO"
+  # The model answered but could not confirm either way (e.g. no viewable media on one side).
+  UNSURE = "UNSURE"
+  # No usable answer (LLM error or unparseable response).
   INCONCLUSIVE = "INCONCLUSIVE"
 
 
@@ -189,15 +253,48 @@ class MediaComparisonVotes:
   yes_votes: int = 0
   no_votes: int = 0
   error_votes: int = 0
+  unsure_votes: int = 0
 
 
 @dataclass
 class UrlMediaComparisonResult:
   url: str
   same_media: MediaMatchVerdict
-  same_incident: MediaMatchVerdict
   same_media_votes: Optional[MediaComparisonVotes] = None
-  same_incident_votes: Optional[MediaComparisonVotes] = None
+
+
+@dataclass
+class NoteRequestSuggestion:
+  suggestion_id: int
+  suggestion_text: str
+  source_link: Optional[str] = None
+
+
+@dataclass
+class Reply:
+  reply_tweet_id: int
+  text: str
+  user_id: Optional[int] = None
+
+
+@dataclass
+class PostMediaAndLinks:
+  """A post's own media and outbound links: media ids, media pbs.twimg.com URLs,
+  expanded URL entities, and quoted post id."""
+
+  media_ids: list[str] = field(default_factory=list)
+  media_urls: list[str] = field(default_factory=list)
+  link_urls: list[str] = field(default_factory=list)
+  quoted_tweet_id: Optional[str] = None
+
+
+@dataclass
+class NoteRequestAndReplyInfo:
+  explicit_request_count: int = 0
+  reply_count: Optional[int] = None
+  source_links: Optional[dict[str, int]] = None
+  suggestions: Optional[list[NoteRequestSuggestion]] = None
+  replies: Optional[list[Reply]] = None
 
 
 @dataclass
@@ -207,6 +304,7 @@ class ContextForGeneration:
   past_live_note_versions_with_suggestions: list[LiveNoteVersion]
   live_note_version_id: Optional[int] = None
   media_comparison_results: Optional[list[UrlMediaComparisonResult]] = None
+  note_request_and_reply_info: Optional[NoteRequestAndReplyInfo] = None
 
 
 # =============================================================================

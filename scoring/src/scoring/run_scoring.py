@@ -5,6 +5,7 @@ merges results and computes contribution statistics for users.  run_scoring shou
 intergrated into main files for execution in internal and external environments.
 """
 import concurrent.futures
+import contextlib
 import copy
 import gc
 import io
@@ -13,14 +14,29 @@ import logging
 import multiprocessing
 from multiprocessing import shared_memory  # type: ignore
 import os
+import resource
+import sys
+import tempfile
 import time
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from . import constants as c, contributor_state, note_ratings, note_status_history, scoring_rules
 from .constants import FinalScoringArgs, ModelResult, PrescoringArgs, ScoringArgs
 from .enums import Scorers, Topics
 from .gaussian_core_with_topics_scorer import GaussianCoreWithTopicsScorer
-from .gaussian_scorer import GaussianScorer, compute_empirical_prior_df
+from .gaussian_expansion_scorer import GaussianExpansionScorer
+from .gaussian_group_scorer import (
+  GaussianCoreGroupScorer,
+  GaussianGroupScorer,
+  coreGroupScoringGroup,
+)
+from .gaussian_scorer import (
+  GaussianScorer,
+  attach_empirical_prior_rater_factors,
+  compute_empirical_prior_curves,
+  compute_empirical_prior_df,
+  select_crnh_notes_for_empirical_prior,
+)
 from .gaussian_topic_scorer import GaussianTopicScorer
 from .matrix_factorization.normalized_loss import NormalizedLossHyperparameters
 from .mf_core_scorer import MFCoreScorer
@@ -33,6 +49,7 @@ from .mf_group_scorer import (
   coalesce_group_model_scored_notes,
   groupScorerCount,
   groupScorerParalleism,
+  nmrGaussGroupScoringGroup,
   nmrScoringGroup,
   nmrTrialScoringGroup,
   trialScoringGroup,
@@ -44,9 +61,21 @@ from .mf_multi_group_scorer import (
 )
 from .mf_topic_scorer import MFTopicScorer, coalesce_topic_models
 from .pandas_utils import get_df_fingerprint, get_df_info, keep_columns
-from .pflip_plus_model import LABEL as PFLIP_LABEL, PFlipPlusModel
+from .pcrh_model import (
+  PCRHModel,
+  collect_previous_pcrh_state,
+  compute_pcrh_predictions,
+  merge_pcrh_results,
+  suppress_pcrh_ineligible,
+)
+from .pflip_plus_model import LABEL as PFLIP_LABEL, PFLIP_PROBA, PFlipPlusModel
 from .post_selection_similarity import PostSelectionSimilarity, apply_post_selection_similarity
-from .process_data import CommunityNotesDataLoader, filter_input_data_for_testing, preprocess_data
+from .process_data import (
+  CommunityNotesDataLoader,
+  ensure_int64_participant_ids,
+  filter_input_data_for_testing,
+  preprocess_data,
+)
 from .quasi_clique_detection import QuasiCliqueDetection
 from .reputation_scorer import ReputationScorer
 from .scorer import Scorer
@@ -55,11 +84,34 @@ from .topic_model import TopicModel
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import sklearn
 
 
 logger = logging.getLogger("birdwatch.run_scoring")
 logger.setLevel(logging.INFO)
+
+
+def _align_participant_id_dtypes_with_notes(
+  notes: pd.DataFrame,
+  ratings: pd.DataFrame,
+  noteStatusHistory: pd.DataFrame,
+  userEnrollment: pd.DataFrame,
+  prescoringRaterModelOutput: Optional[pd.DataFrame] = None,
+) -> None:
+  participantIdDtype = (
+    np.int64 if pd.api.types.is_integer_dtype(notes[c.noteAuthorParticipantIdKey].dtype) else str
+  )
+  ratings[c.raterParticipantIdKey] = ratings[c.raterParticipantIdKey].astype(participantIdDtype)
+  noteStatusHistory[c.noteAuthorParticipantIdKey] = noteStatusHistory[
+    c.noteAuthorParticipantIdKey
+  ].astype(participantIdDtype)
+  userEnrollment[c.participantIdKey] = userEnrollment[c.participantIdKey].astype(participantIdDtype)
+  if prescoringRaterModelOutput is not None:
+    prescoringRaterModelOutput[c.raterParticipantIdKey] = prescoringRaterModelOutput[
+      c.raterParticipantIdKey
+    ].astype(participantIdDtype)
 
 
 def _get_scorers(
@@ -83,6 +135,19 @@ def _get_scorers(
     scorers[Scorers.GaussianCoreWithTopicsScorer] = [
       GaussianCoreWithTopicsScorer(seed=seed, threads=12)
     ]
+    scorers[Scorers.GaussianExpansionScorer] = [GaussianExpansionScorer(seed=seed, threads=12)]
+    scorers[Scorers.GaussianGroupScorer] = [
+      GaussianGroupScorer(
+        includedGroups={nmrGaussGroupScoringGroup},
+        groupId=nmrGaussGroupScoringGroup,
+        threads=4,
+        seed=seed,
+        saveIntermediateState=True,
+        crhThreshold=0.25,
+      ),
+      # Core-group Gaussian NMR veto: group 21 ratings only; MFCoreScorer prescoring.
+      GaussianCoreGroupScorer(seed=seed, threads=4),
+    ]
   scorers[Scorers.MFCoreWithTopicsScorer] = [
     MFCoreWithTopicsScorer(
       seed, pseudoraters, useStableInitialization=useStableInitialization, threads=12
@@ -95,9 +160,7 @@ def _get_scorers(
     MFExpansionScorer(seed, useStableInitialization=useStableInitialization, threads=12)
   ]
   scorers[Scorers.MFExpansionPlusScorer] = [
-    MFExpansionPlusScorer(
-      seed, useStableInitialization=useStableInitialization, threads=12, crhSuperThreshold=0.6
-    )
+    MFExpansionPlusScorer(seed, useStableInitialization=useStableInitialization, threads=12)
   ]
   scorers[Scorers.ReputationScorer] = [
     ReputationScorer(seed, useStableInitialization=useStableInitialization, threads=12)
@@ -130,7 +193,6 @@ def _get_scorers(
       groupThreshold=0.51,
       minMeanNoteScore=-0.01,
       crhThreshold=0.15,
-      crhSuperThreshold=None,
       crnhThresholdIntercept=-0.01,
       crnhThresholdNoteFactorMultiplier=0,
       crnhThresholdNMIntercept=-0.02,
@@ -172,6 +234,22 @@ def _get_scorers(
       groupThreshold=0.51,
     )
   )
+  if not final:
+    scorers[Scorers.MFGroupScorer].append(
+      MFGroupScorer(
+        includedGroups={nmrGaussGroupScoringGroup},
+        groupId=nmrGaussGroupScoringGroup,
+        threads=groupScorerParalleism.get(nmrGaussGroupScoringGroup, 4),
+        seed=seed,
+        saveIntermediateState=True,
+        noteInterceptLambda=0.03 * 3,
+        userInterceptLambda=0.03,
+        globalInterceptLambda=0,
+        noteFactorLambda=0.03,
+        userFactorLambda=0.03,
+        crhThreshold=0.25,
+      )
+    )
   topicScorers: List[Scorer] = []
   for topic in Topics:
     if topic == Topics.InDimensionTwo:
@@ -281,19 +359,17 @@ def _load_data_from_shared_memory_parallelizable(
   Load data from shared memory into the scoringArgs object. This function is designed to be run
   in a multiprocessing pool.
   """
-  scoringArgs.noteTopics = get_df_from_shared_memory(scoringArgsSharedMemory.noteTopics)
-  scoringArgs.ratings = get_df_from_shared_memory(scoringArgsSharedMemory.ratings)
-  scoringArgs.noteStatusHistory = get_df_from_shared_memory(
-    scoringArgsSharedMemory.noteStatusHistory
-  )
-  scoringArgs.userEnrollment = get_df_from_shared_memory(scoringArgsSharedMemory.userEnrollment)
+  scoringArgs.noteTopics = _get_worker_df(scoringArgsSharedMemory.noteTopics)
+  scoringArgs.ratings = _get_worker_df(scoringArgsSharedMemory.ratings)
+  scoringArgs.noteStatusHistory = _get_worker_df(scoringArgsSharedMemory.noteStatusHistory)
+  scoringArgs.userEnrollment = _get_worker_df(scoringArgsSharedMemory.userEnrollment)
 
   if type(scoringArgs) == FinalScoringArgs:
     assert type(scoringArgsSharedMemory) == c.FinalScoringArgsSharedMemory
-    scoringArgs.prescoringNoteModelOutput = get_df_from_shared_memory(
+    scoringArgs.prescoringNoteModelOutput = _get_worker_df(
       scoringArgsSharedMemory.prescoringNoteModelOutput
     )
-    scoringArgs.prescoringRaterModelOutput = get_df_from_shared_memory(
+    scoringArgs.prescoringRaterModelOutput = _get_worker_df(
       scoringArgsSharedMemory.prescoringRaterModelOutput
     )
   return scoringArgs
@@ -352,7 +428,11 @@ def _run_scorer_parallelizable(
 
       configure_logging_for_child_process(special_handler_process_name)
     except ImportError:
-      pass
+      # forkserver children don't inherit the parent's logging config, so without this the
+      # public entrypoint silently drops every INFO log emitted by the scorers.
+      logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s:%(name)s:[pid %(process)d] %(message)s"
+      )
   scorerStartTime = time.perf_counter()
 
   # Load data if multiprocessing
@@ -390,8 +470,31 @@ def _run_scorer_parallelizable(
   else:
     raise ValueError(f"Unknown scoringArgs type: {type(scoringArgs)}")
   scorerEndTime = time.perf_counter()
+  if runParallel:
+    # Workers are reused across scorers, so peak RSS is the max over every scorer this
+    # worker has run so far; current RSS shows what is retained between scorers.
+    logger.info(
+      f"{scorer.get_name()} finished in {(scorerEndTime - scorerStartTime) / 60:.1f} mins. "
+      f"Worker pid {os.getpid()} RSS: {_current_rss_gb():.1f} GB current, {_peak_rss_gb():.1f} GB peak."
+    )
 
   return scoringResults, (scorerEndTime - scorerStartTime)
+
+
+def _current_rss_gb() -> float:
+  """Current resident set size of this process in GB (Linux only; NaN elsewhere)."""
+  try:
+    with open("/proc/self/statm") as f:
+      return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**30
+  except (OSError, ValueError, IndexError):
+    return float("nan")
+
+
+def _peak_rss_gb() -> float:
+  """Lifetime peak resident set size of this process in GB."""
+  maxRss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+  # ru_maxrss is reported in KB on Linux and bytes on macOS.
+  return maxRss / (2**30 if sys.platform == "darwin" else 2**20)
 
 
 def save_df_to_shared_memory(df: pd.DataFrame, shms: List) -> c.SharedMemoryDataframeInfo:
@@ -402,9 +505,11 @@ def save_df_to_shared_memory(df: pd.DataFrame, shms: List) -> c.SharedMemoryData
   """
   with io.BytesIO() as buf:
     df.to_parquet(buf, compression="gzip", engine="pyarrow")
-    size = len(buf.getvalue())
-    shm = shared_memory.SharedMemory(create=True, size=size)
-    shm.buf[:size] = buf.getvalue()
+    # getbuffer() is a zero-copy view; getvalue() would copy the whole serialized frame.
+    with buf.getbuffer() as view:
+      size = view.nbytes
+      shm = shared_memory.SharedMemory(create=True, size=size)
+      shm.buf[:size] = view
   shms.append(shm)  # save the shared memory object so we can close it later
   return c.SharedMemoryDataframeInfo(
     sharedMemoryName=shm.name,
@@ -425,46 +530,121 @@ def get_df_from_shared_memory(
     return pd.read_parquet(buf, dtype_backend="pyarrow")
 
 
+# Rows per record batch in memory-mapped worker inputs: the chunk length pyarrow produces when
+# reading the shared memory parquet copy, so Arrow kernels that work chunk by chunk (e.g. float
+# sums) see the same chunk boundaries on both paths.
+_MEMORY_MAPPED_ROWS_PER_BATCH = 131072
+
+
+def _arrow_schema_after_parquet_round_trip(table: pa.Table) -> pa.Schema:
+  """Schema `table` would come back with from parquet (e.g. dictionary indices widen to int32)."""
+  with io.BytesIO() as buf:
+    pq.write_table(table.slice(0, 0), buf)
+    buf.seek(0)
+    return pq.read_schema(buf)
+
+
+def save_df_to_memory_mapped_file(df: pd.DataFrame, path: str) -> c.MemoryMappedDataframeInfo:
+  """
+  Alternative to save_df_to_shared_memory: writes the df to `path` as an uncompressed Arrow file
+  for get_df_from_memory_mapped_file. Workers map the file instead of each decoding a private
+  copy, so they share one copy of the data through the page cache.
+  """
+  table = pa.Table.from_pandas(df)
+  table = table.cast(_arrow_schema_after_parquet_round_trip(table))
+  batches = table.to_batches(max_chunksize=_MEMORY_MAPPED_ROWS_PER_BATCH)
+  if not batches:
+    # A frame without rows comes back from parquet with one empty chunk per column.
+    batches = [pa.RecordBatch.from_pylist([], schema=table.schema)]
+  with pa.OSFile(path, "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+    for batch in batches:
+      writer.write_batch(batch)
+  logger.info(f"Wrote memory-mapped worker input {path}: {os.path.getsize(path) / 2**30:.2f} GB")
+  return c.MemoryMappedDataframeInfo(path=path)
+
+
+def get_df_from_memory_mapped_file(
+  memoryMappedDfInfo: c.MemoryMappedDataframeInfo,
+) -> pd.DataFrame:
+  """
+  Intended to be called from a process within a multiprocessing pool in parallel.
+  Returns the same frame get_df_from_shared_memory would, backed by the mapped file rather than
+  by memory private to this process.
+  """
+  table = pa.ipc.open_file(pa.memory_map(memoryMappedDfInfo.path, "r")).read_all()
+  return table.to_pandas(types_mapper=pd.ArrowDtype)
+
+
+def _get_worker_df(workerDfInfo: c.WorkerDataframeInfo) -> pd.DataFrame:
+  if isinstance(workerDfInfo, c.MemoryMappedDataframeInfo):
+    return get_df_from_memory_mapped_file(workerDfInfo)
+  return get_df_from_shared_memory(workerDfInfo)
+
+
+@contextlib.contextmanager
+def _worker_input_mmap_dir(args) -> Iterator[Optional[str]]:
+  """
+  Yields a scratch directory for memory-mapped worker inputs, removed on exit, when
+  --workerInputMmapDir is set. Yields None otherwise, in which case inputs go through shared memory.
+  """
+  parentDir = getattr(args, "workerInputMmapDir", None)
+  if not parentDir:
+    yield None
+    return
+  # Absolute, so worker processes resolve the files regardless of their working directory.
+  with tempfile.TemporaryDirectory(
+    prefix="scoring_worker_inputs_", dir=os.path.abspath(parentDir)
+  ) as mmapDir:
+    yield mmapDir
+
+
 def _save_dfs_to_shared_memory(
   scoringArgs: ScoringArgs,
+  mmapDir: Optional[str] = None,
 ) -> Tuple[List[shared_memory.SharedMemory], c.ScoringArgsSharedMemory]:
   """
-  Save large dfs to shared memory. Called before beginning multiprocessing.
+  Save large dfs for worker processes. Called before beginning multiprocessing.
+
+  Dfs go to shared memory as parquet, or to memory-mapped files under mmapDir when it is set.
   """
   shms: List[shared_memory.SharedMemory] = []
-  noteTopics = save_df_to_shared_memory(scoringArgs.noteTopics, shms)
+
+  def save(name: str, df: pd.DataFrame) -> c.WorkerDataframeInfo:
+    if mmapDir is not None:
+      return save_df_to_memory_mapped_file(df, os.path.join(mmapDir, f"{name}.arrow"))
+    return save_df_to_shared_memory(df, shms)
+
+  noteTopics = save("noteTopics", scoringArgs.noteTopics)
   # Order ratings by highVolumeRaterKey so that later we can split ratings
   # to remove ratings from high volume users without having to make a copy.
-  sortedRatings = scoringArgs.ratings.sort_values(
-    [c.highVolumeRaterKey, c.correlatedRaterKey], ascending=True
-  )
-  ratings = save_df_to_shared_memory(
-    keep_columns(
-      sortedRatings,
-      [
-        c.noteIdKey,
-        c.raterParticipantIdKey,
-        c.helpfulNumKey,
-        c.helpfulnessLevelKey,
-        c.createdAtMillisKey,
-        c.highVolumeRaterKey,
-        c.correlatedRaterKey,
-        c.ratingSourceBucketedKey,
-      ]
-      + c.notHelpfulTagsTSVOrder
-      + c.helpfulTagsTSVOrder,
-    ),
-    shms,
-  )
-  noteStatusHistory = save_df_to_shared_memory(scoringArgs.noteStatusHistory, shms)
-  userEnrollment = save_df_to_shared_memory(scoringArgs.userEnrollment, shms)
+  # Prune columns before sorting so the sort copies only the kept columns; the multi-key sort is
+  # stable, so row order is identical either way.
+  sortedRatings = keep_columns(
+    scoringArgs.ratings,
+    [
+      c.noteIdKey,
+      c.raterParticipantIdKey,
+      c.helpfulNumKey,
+      c.helpfulnessLevelKey,
+      c.createdAtMillisKey,
+      c.highVolumeRaterKey,
+      c.correlatedRaterKey,
+      c.ratingSourceBucketedKey,
+    ]
+    + c.notHelpfulTagsTSVOrder
+    + c.helpfulTagsTSVOrder,
+  ).sort_values([c.highVolumeRaterKey, c.correlatedRaterKey], ascending=True)
+  ratings = save("ratings", sortedRatings)
+  del sortedRatings
+  noteStatusHistory = save("noteStatusHistory", scoringArgs.noteStatusHistory)
+  userEnrollment = save("userEnrollment", scoringArgs.userEnrollment)
 
   if type(scoringArgs) == FinalScoringArgs:
-    prescoringNoteModelOutput = save_df_to_shared_memory(
-      scoringArgs.prescoringNoteModelOutput, shms
+    prescoringNoteModelOutput = save(
+      "prescoringNoteModelOutput", scoringArgs.prescoringNoteModelOutput
     )
-    prescoringRaterModelOutput = save_df_to_shared_memory(
-      scoringArgs.prescoringRaterModelOutput, shms
+    prescoringRaterModelOutput = save(
+      "prescoringRaterModelOutput", scoringArgs.prescoringRaterModelOutput
     )
     return shms, c.FinalScoringArgsSharedMemory(
       noteTopics,
@@ -522,12 +702,11 @@ def _run_scorers(
     except ImportError:
       pass
 
-    shms, scoringArgsSharedMemory = _save_dfs_to_shared_memory(scoringArgs)
-
-    with concurrent.futures.ProcessPoolExecutor(
+    with _worker_input_mmap_dir(args) as mmapDir, concurrent.futures.ProcessPoolExecutor(
       mp_context=multiprocessing.get_context("forkserver"),
       max_workers=maxWorkers,
     ) as executor:
+      shms, scoringArgsSharedMemory = _save_dfs_to_shared_memory(scoringArgs, mmapDir)
       logger.info(f"Starting parallel scorer execution with {len(scorers)} scorers.")
       # Pass mostly-empty scoringArgs: the data is too large to be copied in-memory to
       # each process, so must be re-loaded from disk by every scorer's dataLoader.
@@ -676,15 +855,17 @@ def convert_prescoring_rater_model_output_to_coalesced_helpfulness_scores(
 
   scorersEnumDict = _get_scorers(seed=None, pseudoraters=None)
   scorers = chain(*scorersEnumDict.values())
-  uniqueScorerNames = prescoringRaterModelOutput[c.scorerNameKey].unique()
+  # Index rows by scorer once instead of scanning the full (rater x scorer) frame per scorer.
+  outputByScorerName = prescoringRaterModelOutput.groupby(
+    c.scorerNameKey, sort=False, observed=True
+  )
+  rowsByScorerName = outputByScorerName.indices
   for scorer in scorers:
     scorerName = scorer.get_name()
-    if scorerName not in uniqueScorerNames:
+    if scorerName not in rowsByScorerName:
       continue
 
-    scorerOutputInternalNames = prescoringRaterModelOutput[
-      (prescoringRaterModelOutput[c.scorerNameKey] == scorerName)
-    ]
+    scorerOutputInternalNames = outputByScorerName.get_group(scorerName)
     scorerOutputExternalNames = scorerOutputInternalNames.rename(
       columns=scorer._get_user_col_mapping()
     )
@@ -792,6 +973,19 @@ def meta_score(
           c.expansionRatingStatusKey,
         )
       )
+    # Gaussian Expansion runs after MF Expansion and *before* Core so that Core's
+    # ApplyModelResult overwrites it whenever Core scores a note — the same
+    # ordering that prevents MF Expansion from leaving decidedBy on Core-scored notes.
+    if enabledScorers is None or Scorers.GaussianExpansionScorer in enabledScorers:
+      rules.append(
+        scoring_rules.ApplyCoverageModelResult(
+          RuleID.GAUSSIAN_EXPANSION_MODEL,
+          {RuleID.META_INITIAL_NMR},
+          c.gaussianExpansionRatingStatusKey,
+          checkFirmReject=True,
+          crnhCoverage=True,
+        )
+      )
     if enabledScorers is None or Scorers.MFCoreWithTopicsScorer in enabledScorers:
       rules.append(
         scoring_rules.ApplyModelResult(
@@ -888,6 +1082,14 @@ def meta_score(
           nmrTrialScoringGroup,
         )
       )
+    if enabledScorers is None or Scorers.GaussianGroupScorer in enabledScorers:
+      rules.append(
+        scoring_rules.ApplyNMRGroupModelResult(
+          RuleID[f"GROUP_MODEL_{nmrGaussGroupScoringGroup}_NMR"],
+          {RuleID.EXPANSION_MODEL, RuleID.CORE_MODEL},
+          nmrGaussGroupScoringGroup,
+        )
+      )
     if enabledScorers is None or Scorers.GaussianScorer in enabledScorers:
       rules.append(
         scoring_rules.ApplyCoverageModelResult(
@@ -906,6 +1108,17 @@ def meta_score(
           c.gaussianCoreWithTopicsRatingStatusKey,
           checkFirmReject=True,
           crnhCoverage=True,
+        )
+      )
+    # Core-group (21) Gaussian NMR veto: listed after GAUSSIAN_MODEL and
+    # GAUSSIAN_CORE_WITH_TOPICS_MODEL so it can demote CRH promoted by either Gaussian
+    # scorer when the group-21 model disagrees.
+    if enabledScorers is None or Scorers.GaussianGroupScorer in enabledScorers:
+      rules.append(
+        scoring_rules.ApplyNMRGroupModelResult(
+          RuleID[f"GROUP_MODEL_{coreGroupScoringGroup}_NMR"],
+          {RuleID.EXPANSION_MODEL, RuleID.CORE_MODEL},
+          coreGroupScoringGroup,
         )
       )
     if enabledScorers is None or Scorers.MFTopicScorer in enabledScorers:
@@ -1122,6 +1335,22 @@ def _compute_past_n_days_stats(
   return recentStats
 
 
+def _compute_past_n_days_rating_counts(
+  ratings: pd.DataFrame,
+  nDays: int,
+  countColumn: str,
+) -> pd.DataFrame:
+  """Helper function to compute the number of ratings made in the past n days."""
+  cutoff = ratings[c.createdAtMillisKey].max() - (1000 * 60 * 60 * 24 * nDays)
+  return (
+    ratings[ratings[c.createdAtMillisKey] > cutoff]
+    .groupby(c.raterParticipantIdKey)
+    .size()
+    .to_frame(countColumn)
+    .reset_index(drop=False)
+  )
+
+
 def _compute_helpfulness_scores(
   ratings: pd.DataFrame,
   scoredNotes: pd.DataFrame,
@@ -1185,12 +1414,21 @@ def _compute_helpfulness_scores(
     ]:
       scoredNotesWithStats[col] = scoredNotesWithStats[col].astype(bool)
 
+  with c.time_block("Meta Helpfulness Scores: Visible Rating Counts"):
+    # Rating-level counts are shared by the contributor scores and contributor state below, and
+    # require several passes over all ratings, so compute them once.
+    visibleRatingCounts = contributor_state.get_visible_rating_counts(
+      scoredNotesWithStats,
+      ratings,
+      noteStatusHistory,
+    )
   with c.time_block("Meta Helpfulness Scores: Contributor Scores"):
     # Return one row per rater with stats including trackrecord identifying note labels.
     contributorScores = contributor_state.get_contributor_scores(
       scoredNotesWithStats,
       ratings,
       noteStatusHistory,
+      visibleRatingCounts=visibleRatingCounts,
     )
   with c.time_block("Meta Helpfulness Scorers: Contributor State"):
     contributorState, prevState = contributor_state.get_contributor_state(
@@ -1198,7 +1436,9 @@ def _compute_helpfulness_scores(
       ratings,
       noteStatusHistory,
       userEnrollment,
+      visibleRatingCounts=visibleRatingCounts,
     )
+    del visibleRatingCounts
 
   with c.time_block("Meta Helpfulness Scorers: Combining"):
     # We need to do an outer merge because the contributor can have a state (be a new user)
@@ -1288,6 +1528,16 @@ def _compute_helpfulness_scores(
         c.nmrTotal90dKey: pd.Int64Dtype(),
       }
     )
+  with c.time_block("Computing 14d and 90d rating counts"):
+    for nDays, countColumn in [(14, c.ratingsMade14dKey), (90, c.ratingsMade90dKey)]:
+      helpfulnessScores = helpfulnessScores.merge(
+        _compute_past_n_days_rating_counts(ratings, nDays, countColumn),
+        how="left",
+        on=c.raterParticipantIdKey,
+      )
+      helpfulnessScores = helpfulnessScores.fillna({countColumn: 0.0}).astype(
+        {countColumn: pd.Int64Dtype()}
+      )
 
   return helpfulnessScores
 
@@ -1369,53 +1619,15 @@ def run_rater_clustering(notes: pd.DataFrame, ratings: pd.DataFrame) -> pd.DataF
   return postSelectionSimilarityValues.merge(quasiCliques, how="outer")
 
 
-def _build_participant_id_codebook(framesAndColumns):
-  """Replace string participant IDs with plain numpy int64 codes in place, sharing one codebook.
+def get_rater_clustering_values(prescoringRaterModelOutput: pd.DataFrame) -> pd.DataFrame:
+  """Extract the PSS / quasi-clique assignments concatenated onto prescoring rater output.
 
-  Generalizes the prod int64 ID optimization to public data, whose participant IDs are non-numeric
-  strings that astype("int64[pyarrow]") cannot convert. Scoring uses participant IDs only as
-  equality/join/group keys, and prod already runs scoring with int IDs (restoring strings only for
-  output), so replacing IDs with a consistent bijective integer encoding leaves the scoring output
-  unchanged.
-
-  IMPORTANT: this uses plain numpy ``int64`` (NOT ``int64[pyarrow]`` or the nullable ``Int64``).
-  An arrow- or masked-nullable key column propagates its extension dtype through downstream
-  groupby/aggregation (e.g. incorrect_filter groups by raterParticipantId), producing nullable
-  boolean results whose logical ``&`` raises "boolean value of NA is ambiguous" in scoring_rules.
-  Plain numpy int64 behaves like the upstream object-string path (numpy result columns), so it is
-  safe. Because plain int64 cannot represent missing values, this returns ``None`` (skipping the
-  optimization) if any column contains nulls; in practice participant IDs are always present.
-
-  Args:
-    framesAndColumns: list of (DataFrame, column name) pairs to encode in place.
-
-  Returns:
-    pd.Index mapping code -> original value for later decoding, or None if any column has nulls.
+  The two columns come from an outer merge, so a rater in a PSS group but not in a
+  quasi-clique (or vice versa) has NaN in the other column and must be kept.
   """
-  for df, column in framesAndColumns:
-    if df[column].isna().any():
-      logger.info(f"Skipping participant-ID factorization: nulls present in {column}.")
-      return None
-  combined = pd.concat([df[column] for df, column in framesAndColumns], ignore_index=True)
-  _, codebook = pd.factorize(combined)
-  valueToCode = pd.Series(range(len(codebook)), index=codebook)
-  for df, column in framesAndColumns:
-    df[column] = df[column].map(valueToCode).astype("int64")
-  return codebook
-
-
-def _decode_participant_ids(framesAndColumns, codebook):
-  """Inverse of _build_participant_id_codebook: restore original string IDs from int64 codes.
-
-  Matches the upstream astype(str) restoration so downstream/output behavior is unchanged.
-  """
-  codebookValues = codebook.to_numpy()
-  for df, column in framesAndColumns:
-    # Concatenating per-scorer outputs (some empty) can upcast the int64 codes to object/float
-    # dtype, which cannot index codebookValues. The codes are always valid integers, so coerce
-    # back to int64 before decoding.
-    codes = df[column].astype("int64").to_numpy()
-    df[column] = pd.Series(codebookValues[codes], index=df[column].index).astype(str)
+  return prescoringRaterModelOutput[
+    [c.raterParticipantIdKey, c.postSelectionValueKey, c.quasiCliqueValueKey]
+  ].dropna(subset=[c.postSelectionValueKey, c.quasiCliqueValueKey], how="all")
 
 
 def run_prescoring(
@@ -1435,15 +1647,28 @@ def run_prescoring(
   enableNmrDueToMinStableCrhTime: bool = True,
   previousRatingCutoffTimestampMillis: Optional[int] = None,
   maxWorkers: Optional[int] = None,
+  ratingsHandoff: Optional[List[pd.DataFrame]] = None,
 ) -> Tuple[
   pd.DataFrame,
   pd.DataFrame,
   sklearn.pipeline.Pipeline,
   PFlipPlusModel,
+  PCRHModel,
   c.PrescoringMetaOutput,
   pd.DataFrame,
   pd.DataFrame,
+  pd.DataFrame,
 ]:
+  """
+  Args:
+    ratingsHandoff: alternative to `ratings` (pass ratings=None): a one-element list whose frame
+      is popped, so the caller keeps no reference and the unfiltered frame is freed once post
+      selection similarity filtering derives its copy. A frame passed directly as an argument
+      stays referenced by the caller's frame until this function returns.
+  """
+  if ratingsHandoff is not None:
+    assert ratings is None, "Pass ratings either directly or via ratingsHandoff, not both."
+    ratings = ratingsHandoff.pop()
   logger.info("logging environment variables")
   for k, v in os.environ.items():
     print(f"{k}: {v}")
@@ -1483,39 +1708,14 @@ def run_prescoring(
     useStableInitialization=useStableInitialization,
   )
 
-  # Attempt to convert IDs to Int64 before prescoring.  We expect this to succeed in production,
-  # fail when running on public data and fail in some unit tests.
-  conversion = False
-  idCodebook = None
-  try:
-    # Complete all three conversions before doing any updates, so if there are any errors the
-    # updates don't happen.
-    ratingIds = ratings[c.raterParticipantIdKey].astype("int64[pyarrow]")
-    noteStatusHistoryIds = noteStatusHistory[c.noteAuthorParticipantIdKey].astype("int64[pyarrow]")
-    userEnrollmentIds = userEnrollment[c.participantIdKey].astype("int64[pyarrow]")
-    ratings[c.raterParticipantIdKey] = ratingIds
-    noteStatusHistory[c.noteAuthorParticipantIdKey] = noteStatusHistoryIds
-    userEnrollment[c.participantIdKey] = userEnrollmentIds
-    del ratingIds, noteStatusHistoryIds, userEnrollmentIds
-    logger.info(
-      "User IDs for ratings, noteStatusHistory and userEnrollment converted to int64[pyarrow]."
-    )
-    conversion = True
-  except ValueError as e:
-    logger.info(f"Error converting user IDs to ints. Falling back to a factorized codebook. {repr(e)}")
-    # On public data the IDs are non-numeric strings, so factorize them to plain numpy int64
-    # instead. This is result-neutral (restored to strings before output) and, unlike an
-    # int64[pyarrow] cast, does not propagate an extension dtype into downstream groupby results.
-    idCodebook = _build_participant_id_codebook(
+  if runParallel:
+    ensure_int64_participant_ids(
       [
         (ratings, c.raterParticipantIdKey),
         (noteStatusHistory, c.noteAuthorParticipantIdKey),
         (userEnrollment, c.participantIdKey),
       ]
     )
-    conversion = idCodebook is not None
-    if conversion:
-      logger.info("User IDs factorized to numpy int64 using a shared codebook.")
   with c.time_block("Logging Prescoring Inputs RAM usage before _run_scorers"):
     logger.info(get_df_info(notes, "notes"))
     logger.info(get_df_info(ratings, "ratings"))
@@ -1546,40 +1746,21 @@ def run_prescoring(
   del scorers
   gc.collect()
 
-  with c.time_block("Logging Prescoring Results RAM usage (before conversion)"):
+  if runParallel:
+    logger.info("Aligning participant ID dtypes after parallel prescoring.")
+    _align_participant_id_dtypes_with_notes(
+      notes, ratings, noteStatusHistory, userEnrollment, prescoringRaterModelOutput
+    )
+    logger.info("Aligned participant ID dtypes after parallel prescoring.")
+
+  with c.time_block("Logging Prescoring Results RAM usage before fitting post-prescoring models"):
     logger.info(get_df_info(notes, "notes"))
     logger.info(get_df_info(ratings, "ratings"))
     logger.info(get_df_info(noteStatusHistory, "noteStatusHistory"))
     logger.info(get_df_info(userEnrollment, "userEnrollment"))
     logger.info(get_df_info(prescoringNoteModelOutput, "prescoringNoteModelOutput"))
     logger.info(get_df_info(prescoringRaterModelOutput, "prescoringRaterModelOutput"))
-  # Restore IDs as string objects now that prescoring is over and memory pressure is relaxed.
-  if conversion:
-    logger.info("Restoring string IDs.")
-    if idCodebook is not None:
-      # Public-data path: restore original strings via the factorized codebook.
-      _decode_participant_ids(
-        [
-          (ratings, c.raterParticipantIdKey),
-          (noteStatusHistory, c.noteAuthorParticipantIdKey),
-          (userEnrollment, c.participantIdKey),
-          (prescoringRaterModelOutput, c.raterParticipantIdKey),
-        ],
-        idCodebook,
-      )
-    else:
-      ratings[c.raterParticipantIdKey] = ratings[c.raterParticipantIdKey].astype(str)
-      noteStatusHistory[c.noteAuthorParticipantIdKey] = noteStatusHistory[
-        c.noteAuthorParticipantIdKey
-      ].astype(str)
-      userEnrollment[c.participantIdKey] = userEnrollment[c.participantIdKey].astype(str)
-      # Notice that we also do conversion on the prescoring results.
-      prescoringRaterModelOutput[c.raterParticipantIdKey] = prescoringRaterModelOutput[
-        c.raterParticipantIdKey
-      ].astype(str)
-    logger.info("Restoration of original string IDs complete.")
-
-  with c.time_block("Logging Prescoring Results RAM usage (after conversion)"):
+  with c.time_block("Logging Prescoring Results RAM usage after parallel scoring"):
     logger.info(get_df_info(notes, "notes"))
     logger.info(get_df_info(ratings, "ratings"))
     logger.info(get_df_info(noteStatusHistory, "noteStatusHistory"))
@@ -1597,12 +1778,30 @@ def run_prescoring(
     pflipPlusModel = PFlipPlusModel(seed=seed)
     pflipPlusModel.fit(notes, ratings, noteStatusHistory, prescoringRaterModelOutput)
 
+  with c.time_block("Fitting PCRH model"):
+    pcrhModel = PCRHModel(seed=seed)
+    pcrhModel.fit(
+      notes,
+      ratings,
+      noteStatusHistory,
+      prescoringRaterModelOutput,
+      userEnrollment=userEnrollment,
+      noteTopics=noteTopics,
+    )
+
   with c.time_block("Computing empirical prior."):
     currentTime = time.time()
     priorNotes = notes[
       notes[c.createdAtMillisKey]
       >= (pd.to_datetime(currentTime, unit="s") - pd.DateOffset(years=1)).value / 1e6
     ]
+    logger.info(f"notes in lookback window {len(priorNotes)}")
+    # Empirical priors are used only on the CRNH path, so restrict candidates to
+    # notes currently scored as CRNH by the model — not notes whose CRNH status
+    # comes from ScoringDriftGuard (a locked historical outcome).
+    crnhNoteIds = select_crnh_notes_for_empirical_prior(noteStatusHistory)
+    priorNotes = priorNotes[priorNotes[c.noteIdKey].isin(crnhNoteIds)]
+    logger.info(f"CRNH notes (excluding ScoringDriftGuard) in lookback window {len(priorNotes)}")
     priorRatings = ratings[ratings[c.noteIdKey].isin(priorNotes[c.noteIdKey])]
     ratingCounts = (
       priorRatings[[c.noteIdKey, c.raterParticipantIdKey]].groupby(c.noteIdKey).agg("count")
@@ -1624,22 +1823,26 @@ def run_prescoring(
     priorRatings = apply_post_selection_similarity(
       priorNotes,
       priorRatings,
-      prescoringRaterModelOutput[
-        [c.raterParticipantIdKey, c.postSelectionValueKey, c.quasiCliqueValueKey]
-      ].dropna(),
+      get_rater_clustering_values(prescoringRaterModelOutput),
     )
     logger.info(f"recent core ratings for empirical prior {len(priorRatings)}")
-    priorRatings[c.raterParticipantIdKey] = priorRatings[c.raterParticipantIdKey].astype(str)
-    priorRatings = (
-      priorRatings[[c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]]
-      .merge(
-        prescoringRaterModelOutput[[c.raterParticipantIdKey, c.internalRaterFactor1Key]],
-        on=c.raterParticipantIdKey,
-      )
-      .dropna()
+    priorRatings[c.raterParticipantIdKey] = priorRatings[c.raterParticipantIdKey].astype(
+      prescoringRaterModelOutput[c.raterParticipantIdKey].dtype
     )
+    priorRatings = attach_empirical_prior_rater_factors(priorRatings, prescoringRaterModelOutput)
+    logger.info(f"empirical prior ratings with MFCoreScorer rater factors {len(priorRatings)}")
 
-    empiricalTotals = compute_empirical_prior_df(priorRatings)
+    if len(priorRatings) == 0:
+      logger.info("No ratings remaining for empirical prior; writing empty empiricalTotals.")
+      empiricalTotals = pd.DataFrame()
+      empiricalCurves = pd.DataFrame()
+    else:
+      empiricalTotals = compute_empirical_prior_df(priorRatings)
+      candidateRatings = priorRatings[priorRatings[c.noteIdKey].isin(empiricalTotals.index)]
+      empiricalCurves = compute_empirical_prior_curves(candidateRatings)
+    logger.info(
+      f"empirical prior candidate notes: {len(empiricalTotals)}, curves: {len(empiricalCurves)}"
+    )
 
   # Prescoring itself is now done. We will not run final_note_scoring to check note status flips.
   if checkFlips:
@@ -1652,6 +1855,10 @@ def run_prescoring(
     notesToRescoreSet = set(noteStatusHistoryToRescore[c.noteIdKey])
     ratingsToRescore = ratings[ratings["noteId"].isin(notesToRescoreSet)].copy()
     notesToRescore = notes[notes["noteId"].isin(notesToRescoreSet)].copy()
+    # Flip checking only scores the unlocked subset, so release the full frame before the final
+    # scoring workers start.
+    del ratings
+    gc.collect()
 
     scoredNotes, _, _, _ = run_final_note_scoring(
       args,
@@ -1668,11 +1875,13 @@ def run_prescoring(
       prescoringRaterModelOutput=prescoringRaterModelOutput,
       noteTopicClassifier=noteTopicClassifierPipe,
       pflipClassifier=pflipPlusModel,
+      pcrhClassifier=pcrhModel,
       prescoringMetaOutput=prescoringMetaOutput,
       checkFlips=checkFlips,
       enableNmrDueToMinStableCrhTime=enableNmrDueToMinStableCrhTime,
       previousRatingCutoffTimestampMillis=previousRatingCutoffTimestampMillis,
       empiricalTotals=empiricalTotals,
+      empiricalCurves=empiricalCurves,
     )
   else:
     scoredNotes = None
@@ -1682,9 +1891,11 @@ def run_prescoring(
     prescoringRaterModelOutput,
     noteTopicClassifierPipe,
     pflipPlusModel,
+    pcrhModel,
     prescoringMetaOutput,
     scoredNotes,
     empiricalTotals,
+    empiricalCurves,
   )
 
 
@@ -1697,6 +1908,23 @@ def run_contributor_scoring(
   userEnrollment: pd.DataFrame,
   strictColumns: bool = True,
 ) -> pd.DataFrame:
+  ratings[c.raterParticipantIdKey] = ratings[c.raterParticipantIdKey].astype(str)
+  prescoringRaterModelOutput[c.raterParticipantIdKey] = prescoringRaterModelOutput[
+    c.raterParticipantIdKey
+  ].astype(str)
+  noteStatusHistory[c.noteAuthorParticipantIdKey] = noteStatusHistory[
+    c.noteAuthorParticipantIdKey
+  ].astype(str)
+  userEnrollment[c.participantIdKey] = userEnrollment[c.participantIdKey].astype(str)
+  if c.noteAuthorParticipantIdKey in scoredNotes.columns:
+    scoredNotes[c.noteAuthorParticipantIdKey] = scoredNotes[c.noteAuthorParticipantIdKey].astype(
+      str
+    )
+  if c.noteAuthorParticipantIdKey in auxiliaryNoteInfo.columns:
+    auxiliaryNoteInfo[c.noteAuthorParticipantIdKey] = auxiliaryNoteInfo[
+      c.noteAuthorParticipantIdKey
+    ].astype(str)
+
   helpfulnessScores = convert_prescoring_rater_model_output_to_coalesced_helpfulness_scores(
     prescoringRaterModelOutput, userEnrollment
   )
@@ -1949,8 +2177,27 @@ def run_final_note_scoring(
   enableNmrDueToMinStableCrhTime: bool = True,
   maxWorkers: Optional[int] = None,
   empiricalTotals: Optional[pd.DataFrame] = None,
+  empiricalCurves: Optional[pd.DataFrame] = None,
+  pcrhClassifier: Optional[PCRHModel] = None,
+  pcrhRespectFirmReject: bool = True,
   notesToRescore: Optional[c.NotesToRescore] = None,
+  inputsPreprocessed: bool = False,
+  ratingsHandoff: Optional[List[pd.DataFrame]] = None,
 ):
+  """
+  Args:
+    inputsPreprocessed: set when notes, ratings and noteStatusHistory already went through
+      preprocess_data (e.g. the public LocalDataLoader). The second pass is then skipped when all
+      notes are scored, since it would re-run on identical rows; when previousScoredNotes selects
+      a subset it still runs so high-volume raters are recomputed on the rescored notes.
+    ratingsHandoff: alternative to `ratings` (pass ratings=None): a one-element list whose frame
+      is popped, so the caller keeps no reference and the unfiltered frame is freed once scoring
+      derives its filtered copy. A frame passed directly as an argument stays referenced by the
+      caller's frame until this function returns.
+  """
+  if ratingsHandoff is not None:
+    assert ratings is None, "Pass ratings either directly or via ratingsHandoff, not both."
+    ratings = ratingsHandoff.pop()
   metrics = {}
   with c.time_block("Logging Final Scoring RAM usage"):
     logger.info(get_df_info(notes, "notes"))
@@ -1968,12 +2215,48 @@ def run_final_note_scoring(
   # any note scored by pflip, we  compute pflip predictions before pruning the notes and
   # ratings datasets.
   with c.time_block("Computing pflip scores."):
-    # Identify set of adjacent notes to scope notes and ratings datasets.
-    pflipNoteIds = noteStatusHistory[
-      noteStatusHistory[c.timestampMillisOfNmrDueToMinStableCrhTimeKey] > 0
-    ][[c.noteIdKey]]  # Compute pflip for any note currently in stabilization.
-    logger.info(f"computing pflip for {len(pflipNoteIds)} notes in stabilization")
+    # Identify the TARGET set of notes that should receive a pflipProba score:
+    #   (1) notes currently in stabilization (held by NmrDueToMinStableCrhTime), and
+    #   (2) notes that are currently CRH and (re)gained CRH within the past 24 hours.
+    # These are the notes whose flip risk matters for correction-notification timing. pflip
+    # additionally requires every note colocated on the same tweet for peer features, so we
+    # expand to adjacent notes below -- but we track the target set itself for coverage logging.
+    pflipCrhRecencyMillis = 24 * 60 * 60 * 1000
+    firstNonNmrMillis = pd.to_numeric(
+      noteStatusHistory[c.timestampMillisOfNoteFirstNonNMRLabelKey], errors="coerce"
+    )
+    mostRecentNonNmrMillis = pd.to_numeric(
+      noteStatusHistory[c.timestampMillisOfNoteMostRecentNonNMRLabelKey], errors="coerce"
+    )
+    inStabilizationMask = noteStatusHistory[c.timestampMillisOfNmrDueToMinStableCrhTimeKey] > 0
+    isCurrentlyCrhMask = noteStatusHistory[c.currentLabelKey] == c.currentlyRatedHelpful
+    crhRecencyCutoff = c.epochMillis - pflipCrhRecencyMillis
+    recentlyCrhMask = isCurrentlyCrhMask & (
+      firstNonNmrMillis.ge(crhRecencyCutoff) | mostRecentNonNmrMillis.ge(crhRecencyCutoff)
+    )
+    pflipTargetMask = inStabilizationMask | recentlyCrhMask
+    pflipNoteIds = noteStatusHistory[pflipTargetMask][[c.noteIdKey]]
     assert len(pflipNoteIds) == pflipNoteIds[c.noteIdKey].nunique()
+    # Keep an immutable copy of the target set (pflipNoteIds is expanded to peers below).
+    pflipTargetNoteIds = pflipNoteIds.copy()
+    logger.info(
+      "pflip target selection: total=%d (in_stabilization=%d, currently_crh=%d, "
+      "recently_crh_within_24h=%d, stabilization_and_recent_crh_overlap=%d). "
+      "epochMillis=%d, crhRecencyCutoffMillis=%d (window=24h)"
+      % (
+        int(pflipTargetMask.sum()),
+        int(inStabilizationMask.sum()),
+        int(isCurrentlyCrhMask.sum()),
+        int(recentlyCrhMask.sum()),
+        int((inStabilizationMask & recentlyCrhMask).sum()),
+        c.epochMillis,
+        crhRecencyCutoff,
+      )
+    )
+    logger.info(
+      f"computing pflip for {len(pflipNoteIds)} target notes "
+      "(stabilization + recently-CRH); peers on the same tweets added next"
+    )
     pflipTweetIds = (
       notes[[c.noteIdKey, c.tweetIdKey]].merge(pflipNoteIds)[[c.tweetIdKey]].drop_duplicates()
     )
@@ -1991,15 +2274,73 @@ def run_final_note_scoring(
     pflipRatings = apply_post_selection_similarity(
       pflipNotes,
       pflipRatings,
-      prescoringRaterModelOutput[
-        [c.raterParticipantIdKey, c.postSelectionValueKey, c.quasiCliqueValueKey]
-      ].dropna(),
+      get_rater_clustering_values(prescoringRaterModelOutput),
     )
     # Compute pflip scores
     pflipPredictions = pflipClassifier.predict(
       pflipNotes, pflipRatings, pflipNoteStatusHistory, prescoringRaterModelOutput
     )
     logger.info(f"pflip prediction summary:\n{pflipPredictions[PFLIP_LABEL].value_counts()}")
+    # Persist the flip PROBABILITY (used by correction-notification timing) as the canonical
+    # scored-notes `pflipProba` column; PFLIP_LABEL is consumed by scoring rules then dropped below.
+    pflipPredictions = pflipPredictions.rename(columns={PFLIP_PROBA: c.pflipProbaKey})
+
+    # --- pflip target coverage diagnostics ---
+    # Reconcile which of the TARGET notes (stabilization + recently-CRH) actually received a
+    # non-null pflipProba, and bucket the misses by likely cause so the gap is explainable from
+    # stdout alone. Note IDs are canonicalized to Int64 to avoid join-key dtype mismatches.
+    def _canonical_note_ids(series):
+      return set(pd.to_numeric(series, errors="coerce").astype("Int64").dropna())
+
+    targetIds = _canonical_note_ids(pflipTargetNoteIds[c.noteIdKey])
+    if c.pflipProbaKey in pflipPredictions.columns:
+      scoredSeries = pflipPredictions.loc[pflipPredictions[c.pflipProbaKey].notna(), c.noteIdKey]
+    else:
+      # predict() produced no pflipProba column (e.g. no candidate tweets were scored at all).
+      scoredSeries = pd.Series([], dtype="object")
+    scoredIds = _canonical_note_ids(scoredSeries)
+    coveredIds = targetIds & scoredIds
+    missingIds = targetIds - scoredIds
+    logger.info(
+      f"pflip coverage: {len(coveredIds)}/{len(targetIds)} target notes received a non-null "
+      f"pflipProba; {len(missingIds)} target notes did NOT."
+    )
+    if missingIds:
+      ratingNoteIds = _canonical_note_ids(pflipRatings[c.noteIdKey])
+      tweetById = notes[[c.noteIdKey, c.tweetIdKey, c.classificationKey]].copy()
+      tweetById["_cid"] = pd.to_numeric(tweetById[c.noteIdKey], errors="coerce").astype("Int64")
+      missingMeta = tweetById[tweetById["_cid"].isin(missingIds)]
+      # tweetId may be a string in some pipelines (e.g. prescoring's internal scoring call), so
+      # coerce to numeric before the > 0 sentinel check.
+      missingTweetNumeric = pd.to_numeric(missingMeta[c.tweetIdKey], errors="coerce")
+      sentinelTweetIds = set(
+        missingMeta.loc[~missingTweetNumeric.gt(0).fillna(False), "_cid"].dropna()
+      )
+      missingClassIds = set(
+        missingMeta.loc[missingMeta[c.classificationKey].isna(), "_cid"].dropna()
+      )
+      noRatingIds = missingIds - ratingNoteIds
+      notInNotesIds = missingIds - set(tweetById["_cid"].dropna())
+      explainedIds = sentinelTweetIds | missingClassIds | noRatingIds | notInNotesIds
+      otherIds = missingIds - explainedIds
+      logger.info(
+        "pflip missing-target breakdown (reasons may overlap): sentinel_tweetId<=0_or_null=%d, "
+        "classification_null=%d, no_ratings_after_pruning=%d, note_absent_from_notes_df=%d, "
+        "other_dropped_in_feature_extraction=%d"
+        % (
+          len(sentinelTweetIds),
+          len(missingClassIds),
+          len(noRatingIds),
+          len(notInNotesIds),
+          len(otherIds),
+        )
+      )
+      logger.info(f"pflip missing-target sample noteIds (up to 30): {sorted(missingIds)[:30]}")
+      if otherIds:
+        logger.info(
+          "pflip missing-target notes dropped in feature extraction (see 'pflip feature funnel' "
+          f"lines above for the exact step); sample (up to 30): {sorted(otherIds)[:30]}"
+        )
 
   with c.time_block("Determine which notes to score."):
     if previousScoredNotes is None:
@@ -2094,8 +2435,11 @@ def run_final_note_scoring(
       metrics["num_ratings_on_notes_to_rescore"] = len(ratings)
       metrics["latest_rating_created_ms"] = ratings["createdAtMillis"].max()
 
-  with c.time_block("Preprocess smaller dataset since we skipped preprocessing at read time"):
-    notes, ratings, noteStatusHistory = preprocess_data(notes, ratings, noteStatusHistory)
+  if inputsPreprocessed and previousScoredNotes is None:
+    logger.info("Skipping preprocess_data: inputs were preprocessed at read time.")
+  else:
+    with c.time_block("Preprocess smaller dataset since we skipped preprocessing at read time"):
+      notes, ratings, noteStatusHistory = preprocess_data(notes, ratings, noteStatusHistory)
 
   with c.time_block("Note Topic Assignment"):
     # Prune notesFull to include all notes on any post that is having a note scored.  Recall that
@@ -2107,14 +2451,25 @@ def run_final_note_scoring(
     topicModel = TopicModel()
     noteTopics = topicModel.get_note_topics(notesFull, noteTopicClassifiers=[noteTopicClassifier])
 
+  with c.time_block("Computing PCRH predictions."):
+    pcrhPredictions = compute_pcrh_predictions(
+      pcrhClassifier,
+      notes,
+      ratings,
+      noteStatusHistory,
+      prescoringRaterModelOutput,
+      previousScoredNotes,
+      c.epochMillis,
+      userEnrollment=userEnrollment,
+      noteTopics=noteTopics,
+    )
+
   with c.time_block("Post Selection Similarity: Final Scoring"):
     logger.info(f"Post Selection Similarity Final Scoring: begin with {len(ratings)} ratings.")
     ratings = apply_post_selection_similarity(
       notes,
       ratings,
-      prescoringRaterModelOutput[
-        [c.raterParticipantIdKey, c.postSelectionValueKey, c.quasiCliqueValueKey]
-      ].dropna(),
+      get_rater_clustering_values(prescoringRaterModelOutput),
     )
     logger.info(f"Post Selection Similarity Final Scoring: {len(ratings)} ratings remaining.")
 
@@ -2130,31 +2485,8 @@ def run_final_note_scoring(
   maxWorkers = maxWorkers or (4 if previousScoredNotes is None else 6)
   logger.info(f"Number of concurrent scoring workers: {maxWorkers}")
 
-  # Convert participant IDs from strings to Int64 to reduce memory during parallel scoring.
-  # Same optimization used in run_prescoring.
-  idConversion = False
-  idCodebook = None
-  try:
-    ratingIds = ratings[c.raterParticipantIdKey].astype("int64[pyarrow]")
-    noteStatusHistoryIds = noteStatusHistory[c.noteAuthorParticipantIdKey].astype("int64[pyarrow]")
-    userEnrollmentIds = userEnrollment[c.participantIdKey].astype("int64[pyarrow]")
-    prescoringRaterIds = prescoringRaterModelOutput[c.raterParticipantIdKey].astype(
-      "int64[pyarrow]"
-    )
-    ratings[c.raterParticipantIdKey] = ratingIds
-    noteStatusHistory[c.noteAuthorParticipantIdKey] = noteStatusHistoryIds
-    userEnrollment[c.participantIdKey] = userEnrollmentIds
-    prescoringRaterModelOutput[c.raterParticipantIdKey] = prescoringRaterIds
-    del ratingIds, noteStatusHistoryIds, userEnrollmentIds, prescoringRaterIds
-    logger.info("Final scoring: converted participant IDs to int64[pyarrow] for memory reduction.")
-    idConversion = True
-  except ValueError as e:
-    logger.info(
-      f"Final scoring: ID conversion to Int64 failed. Falling back to a factorized codebook. {repr(e)}"
-    )
-    # Public-data path: factorize string IDs to plain numpy int64 (result-neutral, restored before
-    # output, and -- unlike int64[pyarrow] -- safe for downstream groupby).
-    idCodebook = _build_participant_id_codebook(
+  if runParallel:
+    ensure_int64_participant_ids(
       [
         (ratings, c.raterParticipantIdKey),
         (noteStatusHistory, c.noteAuthorParticipantIdKey),
@@ -2162,9 +2494,6 @@ def run_final_note_scoring(
         (prescoringRaterModelOutput, c.raterParticipantIdKey),
       ]
     )
-    idConversion = idCodebook is not None
-    if idConversion:
-      logger.info("Final scoring: participant IDs factorized to numpy int64 using a shared codebook.")
 
   modelResults = _run_scorers(
     args,
@@ -2178,34 +2507,19 @@ def run_final_note_scoring(
       prescoringRaterModelOutput=prescoringRaterModelOutput,
       prescoringMetaOutput=prescoringMetaOutput,
       empiricalTotals=empiricalTotals,
+      empiricalCurves=empiricalCurves,
     ),
     runParallel=runParallel,
     dataLoader=dataLoader,
     maxWorkers=maxWorkers,
   )
 
-  # Restore string IDs now that parallel scoring is complete.
-  if idConversion:
-    if idCodebook is not None:
-      _decode_participant_ids(
-        [
-          (ratings, c.raterParticipantIdKey),
-          (noteStatusHistory, c.noteAuthorParticipantIdKey),
-          (userEnrollment, c.participantIdKey),
-          (prescoringRaterModelOutput, c.raterParticipantIdKey),
-        ],
-        idCodebook,
-      )
-    else:
-      ratings[c.raterParticipantIdKey] = ratings[c.raterParticipantIdKey].astype(str)
-      noteStatusHistory[c.noteAuthorParticipantIdKey] = noteStatusHistory[
-        c.noteAuthorParticipantIdKey
-      ].astype(str)
-      userEnrollment[c.participantIdKey] = userEnrollment[c.participantIdKey].astype(str)
-      prescoringRaterModelOutput[c.raterParticipantIdKey] = prescoringRaterModelOutput[
-        c.raterParticipantIdKey
-      ].astype(str)
-    logger.info("Final scoring: restored participant IDs to strings.")
+  if runParallel:
+    logger.info("Aligning participant ID dtypes after parallel final scoring.")
+    _align_participant_id_dtypes_with_notes(
+      notes, ratings, noteStatusHistory, userEnrollment, prescoringRaterModelOutput
+    )
+    logger.info("Aligned participant ID dtypes after parallel final scoring.")
 
   scoredNotes, auxiliaryNoteInfo = combine_final_scorer_results(modelResults, noteStatusHistory)
 
@@ -2220,6 +2534,14 @@ def run_final_note_scoring(
       auxiliaryNoteInfo[col] = auxiliaryNoteInfo[col].fillna(0).astype(np.int64)
 
   scoredNotes = scoredNotes.merge(pflipPredictions, how="left")
+  # Guarantee the pflip column exists even when no notes were in stabilization: in that case
+  # predict() returns an empty frame whose pflip column is dropped by pd.concat, so the merge
+  # above adds nothing. Mirrors how merge_pcrh_results guarantees pcrhAboveThresholdTime.
+  if c.pflipProbaKey not in scoredNotes.columns:
+    scoredNotes[c.pflipProbaKey] = np.nan
+  scoredNotes, auxiliaryNoteInfo = merge_pcrh_results(
+    pcrhPredictions, scoredNotes, auxiliaryNoteInfo
+  )
   scoredNotes, newNoteStatusHistory, auxiliaryNoteInfo = post_note_scoring(
     scorers,
     scoredNotes,
@@ -2258,6 +2580,19 @@ def run_final_note_scoring(
     )
 
     newNoteStatusHistory = pd.concat([newNoteStatusHistory, noteStatusHistoryPassthrough])
+
+  previousPcrhNoteIds, previousPcrhTimes = collect_previous_pcrh_state(
+    previousScoredNotes, noteStatusHistory
+  )
+  scoredNotes = suppress_pcrh_ineligible(
+    scoredNotes,
+    previousPcrhNoteIds=previousPcrhNoteIds or None,
+    previousPcrhTimes=previousPcrhTimes or None,
+    currentTimeMillis=c.epochMillis,
+  )
+  newNoteStatusHistory[c.pcrhAboveThresholdTimeKey] = newNoteStatusHistory[c.noteIdKey].map(
+    scoredNotes.set_index(c.noteIdKey)[c.pcrhAboveThresholdTimeKey]
+  )
 
   return scoredNotes, newNoteStatusHistory, auxiliaryNoteInfo, metrics
 
@@ -2318,6 +2653,8 @@ def post_note_scoring(
       noteStatusHistory
     ), "noteStatusHistory should be complete, and all notes should be scored."
 
+  scoredNotes = suppress_pcrh_ineligible(scoredNotes)
+
   # Merge scoring results into noteStatusHistory, check flip rates, and set rescoringActiveRules.
   with c.time_block("Post-scorers: Update note status history"):
     mergedNoteStatuses = note_status_history.merge_old_and_new_note_statuses(
@@ -2358,6 +2695,8 @@ def post_note_scoring(
     scoredNotes[c.timestampMillisOfNmrDueToMinStableCrhTimeKey] = newNoteStatusHistory[
       c.timestampMillisOfNmrDueToMinStableCrhTimeKey
     ]
+    # Set by run_combine_scoring_outputs from the minute partition path.
+    scoredNotes[c.timestampMinuteOfFinalScoringOutput] = np.nan
 
     scoredNotes = _add_deprecated_columns(scoredNotes)
     scoredNotes = scoredNotes.drop(columns=PFLIP_LABEL)
@@ -2397,6 +2736,7 @@ def run_scoring(
         c.PrescoringMetaOutput,
         Optional[pd.DataFrame],
         Optional[pd.DataFrame],
+        Optional[pd.DataFrame],
       ],
       None,
     ]
@@ -2409,6 +2749,8 @@ def run_scoring(
   previousScoredNotes: Optional[pd.DataFrame] = None,
   previousAuxiliaryNoteInfo: Optional[pd.DataFrame] = None,
   previousRatingCutoffTimestampMillis: Optional[int] = 0,
+  maxWorkers: Optional[int] = None,
+  skipPss: bool = False,
 ):
   """Runs both phases of scoring consecutively. Only for adhoc/testing use.
   In prod, we run each phase as a separate binary.
@@ -2454,16 +2796,30 @@ def run_scoring(
     filterPrescoringInputToSimulateDelayInHours,
   )
 
-  postSelectionSimilarityValues = run_rater_clustering(notes=notes, ratings=ratings)
+  if skipPss:
+    # Validation / debug path: skip the multi-hour PSS pair-counts step and feed
+    # an empty PSS DataFrame downstream. `apply_post_selection_similarity`
+    # tolerates this (no correlated raters identified, no filtering applied) and
+    # `prescoringRaterModelOutput`'s concat with PSS values becomes a no-op.
+    # Output scores will differ slightly from a full run because PSS-based
+    # correlated-rater suppression is disabled.
+    logger.info("skipPss=True: skipping run_rater_clustering; using empty PSS DataFrame.")
+    postSelectionSimilarityValues = pd.DataFrame(
+      columns=[c.raterParticipantIdKey, c.postSelectionValueKey, c.quasiCliqueValueKey]
+    )
+  else:
+    postSelectionSimilarityValues = run_rater_clustering(notes=notes, ratings=ratings)
 
   (
     prescoringNoteModelOutput,
     prescoringRaterModelOutput,
     prescoringNoteTopicClassifier,
     prescoringPflipClassifier,
+    prescoringPcrhClassifier,
     prescoringMetaOutput,
     prescoringScoredNotes,
     empiricalTotals,
+    empiricalCurves,
   ) = run_prescoring(
     args,
     notes=prescoringNotesInput,
@@ -2478,6 +2834,7 @@ def run_scoring(
     useStableInitialization=useStableInitialization,
     checkFlips=False,
     previousRatingCutoffTimestampMillis=previousRatingCutoffTimestampMillis,
+    maxWorkers=maxWorkers,
   )
 
   logger.info("We invoked run_scoring and are now in between prescoring and scoring.")
@@ -2491,6 +2848,7 @@ def run_scoring(
         prescoringMetaOutput,
         prescoringScoredNotes,
         empiricalTotals,
+        empiricalCurves,
       )
   logger.info("Starting final scoring")
 
@@ -2511,152 +2869,18 @@ def run_scoring(
     prescoringRaterModelOutput=prescoringRaterModelOutput,
     noteTopicClassifier=prescoringNoteTopicClassifier,
     pflipClassifier=prescoringPflipClassifier,
+    pcrhClassifier=prescoringPcrhClassifier,
     prescoringMetaOutput=prescoringMetaOutput,
     checkFlips=checkFlips,
     previousScoredNotes=previousScoredNotes,
     previousAuxiliaryNoteInfo=previousAuxiliaryNoteInfo,
     previousRatingCutoffTimestampMillis=previousRatingCutoffTimestampMillis,
     empiricalTotals=empiricalTotals,
+    empiricalCurves=empiricalCurves,
+    maxWorkers=maxWorkers,
   )
 
   logger.info("Starting contributor scoring")
-
-  helpfulnessScores = run_contributor_scoring(
-    ratings=ratings,
-    scoredNotes=scoredNotes,
-    auxiliaryNoteInfo=auxiliaryNoteInfo,
-    prescoringRaterModelOutput=prescoringRaterModelOutput,
-    noteStatusHistory=newNoteStatusHistory,
-    userEnrollment=userEnrollment,
-    strictColumns=strictColumns,
-  )
-
-  return scoredNotes, helpfulnessScores, newNoteStatusHistory, auxiliaryNoteInfo
-
-
-def run_prescoring_phase(
-  args,
-  notes: pd.DataFrame,
-  ratings: pd.DataFrame,
-  noteStatusHistory: pd.DataFrame,
-  userEnrollment: pd.DataFrame,
-  seed: Optional[int] = None,
-  enabledScorers: Optional[Set[Scorers]] = None,
-  runParallel: bool = True,
-  dataLoader: Optional[CommunityNotesDataLoader] = None,
-  useStableInitialization: bool = True,
-  cutoffTimestampMillis: Optional[int] = None,
-  excludeRatingsAfterANoteGotFirstStatusPlusNHours: Optional[int] = None,
-  daysInPastToApplyPostFirstStatusFiltering: Optional[int] = 14,
-  filterPrescoringInputToSimulateDelayInHours: Optional[int] = None,
-  previousRatingCutoffTimestampMillis: Optional[int] = 0,
-):
-  """Run only the prescoring phase as a standalone process.
-
-  This mirrors the prescoring portion of run_scoring so that prescoring and final scoring can
-  be run as separate processes (as they are in production). Running them separately means the
-  prescoring working set is reclaimed by process exit before final scoring begins, lowering peak
-  RAM. The returned tuple matches run_prescoring's return so it can be written to disk with
-  process_data.write_prescoring_output (empiricalTotals must be persisted separately).
-  """
-  notes, ratings, prescoringNotesInput, prescoringRatingsInput = filter_input_data_for_testing(
-    notes,
-    ratings,
-    noteStatusHistory,
-    cutoffTimestampMillis,
-    excludeRatingsAfterANoteGotFirstStatusPlusNHours,
-    daysInPastToApplyPostFirstStatusFiltering,
-    filterPrescoringInputToSimulateDelayInHours,
-  )
-
-  postSelectionSimilarityValues = run_rater_clustering(notes=notes, ratings=ratings)
-
-  return run_prescoring(
-    args,
-    notes=prescoringNotesInput,
-    ratings=prescoringRatingsInput,
-    noteStatusHistory=noteStatusHistory,
-    userEnrollment=userEnrollment,
-    postSelectionSimilarityValues=postSelectionSimilarityValues,
-    seed=seed,
-    enabledScorers=enabledScorers,
-    runParallel=runParallel,
-    dataLoader=dataLoader,
-    useStableInitialization=useStableInitialization,
-    checkFlips=False,
-    previousRatingCutoffTimestampMillis=previousRatingCutoffTimestampMillis,
-  )
-
-
-def run_final_phase(
-  args,
-  notes: pd.DataFrame,
-  ratings: pd.DataFrame,
-  noteStatusHistory: pd.DataFrame,
-  userEnrollment: pd.DataFrame,
-  prescoringNoteModelOutput: pd.DataFrame,
-  prescoringRaterModelOutput: pd.DataFrame,
-  noteTopicClassifier: sklearn.pipeline.Pipeline,
-  pflipClassifier: PFlipPlusModel,
-  prescoringMetaOutput: c.PrescoringMetaOutput,
-  empiricalTotals: Optional[pd.DataFrame] = None,
-  seed: Optional[int] = None,
-  pseudoraters: Optional[bool] = True,
-  enabledScorers: Optional[Set[Scorers]] = None,
-  strictColumns: bool = True,
-  runParallel: bool = True,
-  dataLoader: Optional[CommunityNotesDataLoader] = None,
-  useStableInitialization: bool = True,
-  checkFlips: bool = True,
-  previousScoredNotes: Optional[pd.DataFrame] = None,
-  previousAuxiliaryNoteInfo: Optional[pd.DataFrame] = None,
-  previousRatingCutoffTimestampMillis: Optional[int] = 0,
-  cutoffTimestampMillis: Optional[int] = None,
-  excludeRatingsAfterANoteGotFirstStatusPlusNHours: Optional[int] = None,
-  daysInPastToApplyPostFirstStatusFiltering: Optional[int] = 14,
-  filterPrescoringInputToSimulateDelayInHours: Optional[int] = None,
-):
-  """Run final note scoring and contributor scoring as a standalone process.
-
-  This mirrors the final-scoring and contributor-scoring portion of run_scoring. Prescoring
-  outputs are passed in (loaded from disk) rather than recomputed in-process. The input filtering
-  is recomputed with the same args so notes/ratings match the single-process path; final scoring
-  does not need the rater clustering values (only prescoring does).
-  """
-  notes, ratings, _, _ = filter_input_data_for_testing(
-    notes,
-    ratings,
-    noteStatusHistory,
-    cutoffTimestampMillis,
-    excludeRatingsAfterANoteGotFirstStatusPlusNHours,
-    daysInPastToApplyPostFirstStatusFiltering,
-    filterPrescoringInputToSimulateDelayInHours,
-  )
-
-  scoredNotes, newNoteStatusHistory, auxiliaryNoteInfo, _ = run_final_note_scoring(
-    args,
-    notes=notes,
-    ratings=ratings,
-    noteStatusHistory=noteStatusHistory,
-    userEnrollment=userEnrollment,
-    seed=seed,
-    pseudoraters=pseudoraters,
-    enabledScorers=enabledScorers,
-    strictColumns=strictColumns,
-    runParallel=runParallel,
-    dataLoader=dataLoader,
-    useStableInitialization=useStableInitialization,
-    prescoringNoteModelOutput=prescoringNoteModelOutput,
-    prescoringRaterModelOutput=prescoringRaterModelOutput,
-    noteTopicClassifier=noteTopicClassifier,
-    pflipClassifier=pflipClassifier,
-    prescoringMetaOutput=prescoringMetaOutput,
-    checkFlips=checkFlips,
-    previousScoredNotes=previousScoredNotes,
-    previousAuxiliaryNoteInfo=previousAuxiliaryNoteInfo,
-    previousRatingCutoffTimestampMillis=previousRatingCutoffTimestampMillis,
-    empiricalTotals=empiricalTotals,
-  )
 
   helpfulnessScores = run_contributor_scoring(
     ratings=ratings,

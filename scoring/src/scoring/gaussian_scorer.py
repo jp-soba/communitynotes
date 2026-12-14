@@ -1,6 +1,5 @@
 import gc
 import logging
-import random
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import constants as c, helpfulness_scores, note_ratings, process_data, tag_filter
@@ -16,6 +15,44 @@ import torch
 
 logger = logging.getLogger("birdwatch.mf_base_scorer")
 logger.setLevel(logging.INFO)
+
+
+def select_crnh_notes_for_empirical_prior(
+  noteStatusHistory: pd.DataFrame,
+) -> pd.Series:
+  """Return noteIds currently scored as CURRENTLY_RATED_NOT_HELPFUL by the model.
+
+  Notes whose CRNH status comes from ScoringDriftGuard are excluded, because
+  that status is a locked historical outcome rather than the current model score.
+  """
+  decidedBy = noteStatusHistory[c.currentDecidedByKey].astype("string[pyarrow]").fillna("")
+  return noteStatusHistory.loc[
+    (noteStatusHistory[c.currentLabelKey] == c.currentlyRatedNotHelpful)
+    & (~decidedBy.str.startswith("ScoringDriftGuard")),
+    c.noteIdKey,
+  ]
+
+
+def attach_empirical_prior_rater_factors(
+  ratings: pd.DataFrame,
+  prescoringRaterModelOutput: pd.DataFrame,
+  prescoringScorerName: str = "MFCoreScorer",
+) -> pd.DataFrame:
+  """Attach exactly one rater factor per rating, taken from a single prescoring scorer.
+
+  prescoringRaterModelOutput has one row per (rater, prescoring scorer). Merging it without the
+  scorer filter duplicates every rating once per scorer and mixes incompatible factor spaces.
+  Raters without a factor from the chosen scorer are dropped.
+  """
+  raterFactors = prescoringRaterModelOutput.loc[
+    prescoringRaterModelOutput[c.scorerNameKey] == prescoringScorerName,
+    [c.raterParticipantIdKey, c.internalRaterFactor1Key],
+  ].dropna()
+  return (
+    ratings[[c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey]]
+    .merge(raterFactors, on=c.raterParticipantIdKey, validate="many_to_one")
+    .dropna()
+  )
 
 
 def compute_empirical_prior_df(
@@ -70,15 +107,80 @@ def compute_empirical_prior_df(
   return pivot
 
 
+def compute_empirical_prior_curves(
+  ratingsWithFactors: pd.DataFrame,
+  quantileRange: Optional[np.ndarray] = None,
+) -> pd.DataFrame:
+  """Compute CRNH gaussian curves for empirical-prior candidate notes.
+
+  These curves are persisted at prescoring time so final scoring can look them
+  up even when the candidate notes are not in the current scoring batch.
+  """
+  if quantileRange is None:
+    quantileRange = c.smoothedRange
+  if len(ratingsWithFactors) == 0:
+    return pd.DataFrame()
+  curves = GaussianScorer()._return_all_pts(ratingsWithFactors, quantileRange, isCrh=False)
+  curves.index.name = c.noteIdKey
+  return curves
+
+
+def _curves_frame(
+  allCurves: pd.DataFrame,
+  ratingsWithFactors: pd.DataFrame,
+) -> pd.DataFrame:
+  """Normalize curve input to a DataFrame indexed by noteId."""
+  if isinstance(allCurves, pd.DataFrame):
+    if c.noteIdKey in allCurves.columns:
+      return allCurves.set_index(c.noteIdKey)
+    return allCurves
+  uniqueNotes = np.unique(ratingsWithFactors[c.noteIdKey].values)
+  return pd.DataFrame(allCurves, index=uniqueNotes)
+
+
+def empirical_prior_weight_fraction(
+  raterWeights: np.ndarray,
+  smoothingWeights: np.ndarray,
+  maxDataRatio: Optional[float],
+) -> np.ndarray:
+  """Fraction of each note's smoothing weight that is drawn toward its empirical prior.
+
+  At quantile q a note's curve is the weighted mean of its ratings (total kernel weight W_q) and its
+  smoothing value (weight w). Moving a fraction p of w onto the empirical prior gives the prior a
+  share p*w / (W_q + w) at q; the rest of w stays on the default smoothing value, so total
+  regularization is unchanged. p is the largest value in [0, 1] for which the prior's share,
+  averaged over quantiles, is at most maxDataRatio times the ratings' averaged share
+  W_q / (W_q + w). Notes with fewer or sparser ratings therefore lean less on the prior.
+
+  Args:
+    raterWeights: (notes, quantiles) total rater kernel weight per quantile.
+    smoothingWeights: (notes,) smoothing weight per note.
+    maxDataRatio: None to apply the prior with the full smoothing weight.
+  """
+  if maxDataRatio is None:
+    return np.ones(len(smoothingWeights), dtype=np.float32)
+  totalWeights = raterWeights + smoothingWeights[:, np.newaxis]
+  dataShare = (raterWeights / totalWeights).mean(axis=1)
+  shareGainPerUnitWeight = (1.0 / totalWeights).mean(axis=1)
+  maxPriorWeight = maxDataRatio * dataShare / shareGainPerUnitWeight
+  return np.clip(maxPriorWeight / smoothingWeights, 0.0, 1.0).astype(np.float32)
+
+
 def lookup_empirical_priors(
   empiricalTotals: pd.DataFrame,
   ratingsWithFactors: pd.DataFrame,
   allCurves: pd.DataFrame,
   strictMin: int = 7,
-):
-  candidateMatrix = empiricalTotals.values
-  candidateIndex = empiricalTotals.index.values
+  candidateCurves: Optional[pd.DataFrame] = None,
+  chunkSize: int = 4096,
+) -> pd.DataFrame:
+  """Average the CRNH curves of every candidate whose rating counts cover the query note's.
 
+  A candidate matches when, in every (factor bin, helpfulNum) cell where the query note has
+  ratings, the candidate has at least min(query count, strictMin). Every match is averaged rather
+  than sampled so the prior is identical across runs and across scoring passes over the same note.
+  Candidates without a usable curve (missing, NaN, or flagged -1 for insufficient data) never match.
+  """
   queryMatrix = compute_empirical_prior_df(
     ratingsWithFactors, minNeg=3, maxNeg=np.inf, minPos=3, maxPos=np.inf
   )
@@ -89,55 +191,54 @@ def lookup_empirical_priors(
   queryIds = queryMatrix.index.values
   queryMatrix = queryMatrix.values  # (Q, F)
 
+  # --recent slices and per-group / population-sampled rating subsets often have
+  # no notes with >=3 ratings on each side.
+  if len(queryIds) == 0:
+    return pd.DataFrame()
+
+  # Prefer persisted candidate curves from prescoring. The current scoring batch
+  # often does not include the historical CRNH notes that make up the prior.
+  if candidateCurves is not None and len(candidateCurves) > 0:
+    curveDf = _curves_frame(candidateCurves, ratingsWithFactors)
+  else:
+    curveDf = _curves_frame(allCurves, ratingsWithFactors)
+  candidateCurveDf = curveDf.reindex(empiricalTotals.index)
+  curveValues = candidateCurveDf.to_numpy(dtype=np.float64)
+  quantileValues = candidateCurveDf.drop(
+    columns=[c.internalNoteFactor1Key], errors="ignore"
+  ).to_numpy(dtype=np.float64)
+  hasCurve = np.isfinite(curveValues).all(axis=1) & (quantileValues >= 0).all(axis=1)
+  candidateMatrix = empiricalTotals.values[hasCurve]
+  candidateIds = empiricalTotals.index.values[hasCurve]
+  curveValues = curveValues[hasCurve]
+  if len(candidateIds) == 0:
+    return pd.DataFrame(columns=candidateCurveDf.columns)
+
   # require either that the prior candidates have strictly more than the query, or more than strictMin
   requiredMin = np.where(queryMatrix <= strictMin, queryMatrix, strictMin)
-
   requiredMin = np.where(queryMatrix > 0, requiredMin, 0)
+  selfPositions = pd.Index(candidateIds).get_indexer(queryIds)
 
-  Q, C = len(queryIds), len(candidateIndex)
-  isSupersetMatrix = np.ones((Q, C), dtype=bool)
+  numQueries = len(queryIds)
+  matchCounts = np.zeros(numQueries, dtype=np.int64)
+  curveSums = np.zeros((numQueries, curveValues.shape[1]), dtype=np.float64)
+  for start in range(0, numQueries, chunkSize):
+    end = min(start + chunkSize, numQueries)
+    isSuperset = np.ones((end - start, len(candidateIds)), dtype=bool)
+    for f in range(candidateMatrix.shape[1]):
+      isSuperset &= candidateMatrix[:, f][np.newaxis, :] >= requiredMin[start:end, f][:, np.newaxis]
+    chunkSelf = selfPositions[start:end]
+    selfRows = np.where(chunkSelf >= 0)[0]
+    isSuperset[selfRows, chunkSelf[selfRows]] = False
+    matchCounts[start:end] = isSuperset.sum(axis=1)
+    curveSums[start:end] = isSuperset.astype(np.float64) @ curveValues
 
-  for f in range(candidateMatrix.shape[1]):
-    colGe = candidateMatrix[:, f][np.newaxis, :] >= requiredMin[:, f][:, np.newaxis]
-    isSupersetMatrix &= colGe
-
-  # Remove self-matches
-  if np.isin(queryIds, candidateIndex).any():
-    # Map candidate_index to column positions
-    candPos = {id_: i for i, id_ in enumerate(candidateIndex)}
-    # Find which queries are also candidates
-    selfMatchQueries = np.isin(queryIds, candidateIndex)
-    queryRowsSelf = np.where(selfMatchQueries)[0]
-    selfCols = np.array([candPos[qid] for qid in queryIds[selfMatchQueries]])
-    isSupersetMatrix[queryRowsSelf, selfCols] = False
-
-  # Collect 30 samples for each, fill with 0 where < 30 available
-  supersetLists = np.array(
-    [
-      random.choices(candidateIndex[row].tolist(), k=30)
-      if len(candidateIndex[row].tolist()) >= 30
-      else candidateIndex[row].tolist() + [0] * (30 - len(candidateIndex[row].tolist()))
-      for row in isSupersetMatrix
-    ]
+  matched = matchCounts > 0
+  return pd.DataFrame(
+    curveSums[matched] / matchCounts[matched, np.newaxis],
+    index=queryIds[matched],
+    columns=candidateCurveDf.columns,
   )
-
-  # Map back to original query_ids order
-  resultSupersets = pd.DataFrame(
-    np.empty(shape=(len(queryIds), 30), dtype=np.int64), index=queryIds
-  )
-  resultSupersets.loc[queryIds] = supersetLists
-
-  noteIds = ratingsWithFactors[c.noteIdKey].values
-  uniqueNotes, noteIndices = np.unique(noteIds, return_inverse=True)
-
-  # calculate average of gaussian curves for prior candidates
-  curveDf = pd.DataFrame(allCurves, index=uniqueNotes)
-  nanDf = pd.DataFrame(np.nan, columns=curveDf.columns, index=[0], dtype=np.float64)
-  curveDfWNan = pd.concat([curveDf, nanDf])
-  testDf = curveDfWNan.loc[resultSupersets.values.flatten()]
-  dfAvg = testDf.groupby(np.arange(len(testDf)) // 30).mean()
-  dfAvg.index = queryIds
-  return dfAvg
 
 
 class GaussianScorer(Scorer):
@@ -147,7 +248,7 @@ class GaussianScorer(Scorer):
     self,
     includedTopics: Set[str] = set(),
     excludeTopics: bool = True,
-    includedGroups: Set[int] = c.coverageGroups,  # by default this runs only for core
+    includedGroups: Set[int] = c.coreGroups,  # core includes coreGroupScoringGroup
     includeUnassigned: bool = True,
     strictInclusion: bool = False,
     captureThreshold: Optional[float] = 0.5,
@@ -163,7 +264,8 @@ class GaussianScorer(Scorer):
     crnhThresholdNoteFactorMultiplier: float = 0,
     crnhThresholdNMIntercept: float = -0.6,
     crnhThresholdUCBIntercept: float = -0.5,
-    crhSuperThreshold: Optional[float] = 0.65,
+    enableRatioCrnh: bool = True,
+    crhSuperThreshold: Optional[float] = None,
     crhThresholdNoHighVol: float = 0.45,
     crhThresholdNoCorrelated: float = 0.45,
     lowDiligenceThreshold: float = 0.263,
@@ -175,15 +277,20 @@ class GaussianScorer(Scorer):
     tagFilterPercentile: int = 95,
     incorrectFilterThreshold: float = 2.5,
     firmRejectThreshold: Optional[float] = None,
+    # If False, FilterLargeFactor marks |factor| > threshold as FIRM_REJECT even without prior CRH.
+    largeFactorRequiresCrh: bool = True,
     minMinorityNetHelpfulRatings: Optional[int] = None,
     minMinorityNetHelpfulRatio: Optional[float] = None,
     populationSampledRatingPerNoteLossRatio: Optional[float] = 10.0,
     nPoints=50,
-    nBinsEachSide=25,
+    nBinsEachSide=26,  # 2*(nBinsEachSide-1)=50 centers, matches len(c.quantileRange)
     calculateBins=False,
+    centeredBins: bool = False,
     crhParams: c.GaussianParams = c.gaussianCrhParams,
     crnhParams: c.GaussianParams = c.gaussianCrnhParams,
     useMfNoteParams=True,
+    crnhMinSignCount: int = 3,
+    crnhMinNotHelpfulSignCount: Optional[int] = c.defaultCrnhMinNotHelpfulSignCount,
   ):
     """Configure GaussianScorer object.
 
@@ -207,7 +314,10 @@ class GaussianScorer(Scorer):
         often a rater must predict the eventual outcome when rating before a note is assigned status.
       crhThreshold: Minimum intercept for most notes to achieve CRH status.
       crnhThresholdIntercept: Maximum intercept for most notes to achieve CRNH status.
-
+      crnhMinSignCount: Minimum ratings from raters on each side of the factor spectrum required
+        for GeneralCRNH, UcbCRNH and NmCRNH (RatioCRNH already requires it).
+      crnhMinNotHelpfulSignCount: If set, replaces crnhMinSignCount (and RatioCRNH's minimum
+        ratings per side) with this many NOT_HELPFUL ratings per side.
     """
     super().__init__(
       includedTopics=includedTopics,
@@ -230,6 +340,7 @@ class GaussianScorer(Scorer):
     self._crnhThresholdNoteFactorMultiplier = crnhThresholdNoteFactorMultiplier
     self._crnhThresholdNMIntercept = crnhThresholdNMIntercept
     self._crnhThresholdUCBIntercept = crnhThresholdUCBIntercept
+    self._enableRatioCrnh = enableRatioCrnh
     self._crhSuperThreshold = crhSuperThreshold
     self._crhThresholdNoHighVol = crhThresholdNoHighVol
     self._crhThresholdNoCorrelated = crhThresholdNoCorrelated
@@ -241,16 +352,19 @@ class GaussianScorer(Scorer):
     self._tagFilterPercentile = tagFilterPercentile
     self._incorrectFilterThreshold = incorrectFilterThreshold
     self._firmRejectThreshold = firmRejectThreshold
+    self._largeFactorRequiresCrh = largeFactorRequiresCrh
     self._minMinorityNetHelpfulRatings = minMinorityNetHelpfulRatings
     self._minMinorityNetHelpfulRatio = minMinorityNetHelpfulRatio
     self._populationSampledRatingPerNoteLossRatio = populationSampledRatingPerNoteLossRatio
     self._nPoints = nPoints
     self._nBinsEachSide = nBinsEachSide
     self._calculateBins = calculateBins
+    self._centeredBins = centeredBins
     self._crhParams = crhParams
     self._crnhParams = crnhParams
     self._useMfNoteParams = useMfNoteParams
-    self._centeredBins = False
+    self._crnhMinSignCount = crnhMinSignCount
+    self._crnhMinNotHelpfulSignCount = crnhMinNotHelpfulSignCount
 
   def get_prescoring_name(self):
     return "MFCoreScorer"
@@ -394,6 +508,7 @@ class GaussianScorer(Scorer):
     quantileRange: np.array,
     isCrh=True,
     empiricalPriors=None,
+    additionalRows: Optional[pd.DataFrame] = None,
   ) -> pd.DataFrame:
     params = self._crhParams if isCrh else self._crnhParams
 
@@ -401,11 +516,29 @@ class GaussianScorer(Scorer):
     quantileCols = [f"{x:5.3f}" for x in quantileRange]
     quantileArray = np.array(quantileRange, dtype=np.float32)
 
+    # Only three columns are read from the ratings frame below. To keep extra
+    # memory minimal when injecting additional rows (e.g. author HELPFUL self-
+    # ratings on the CRH path), build a narrow scoring frame instead of copying
+    # the full wide ratings DataFrame. When no additional rows are provided we
+    # reuse the original object to avoid any allocation.
+    neededCols = [c.noteIdKey, c.helpfulNumKey, c.internalRaterFactor1Key]
+    if additionalRows is not None and len(additionalRows) > 0:
+      scoringRatings = pd.concat(
+        [
+          ratingsForTrainingWithFactors[neededCols],
+          additionalRows[neededCols],
+        ],
+        ignore_index=True,
+        copy=False,
+      )
+    else:
+      scoringRatings = ratingsForTrainingWithFactors
+
     assert (
-      ratingsForTrainingWithFactors[c.internalRaterFactor1Key].isna().sum() == 0
+      scoringRatings[c.internalRaterFactor1Key].isna().sum() == 0
     ), "all rater factors must be non nan"
-    noteIds = ratingsForTrainingWithFactors[c.noteIdKey].values
-    helpfulScores = ratingsForTrainingWithFactors[c.helpfulNumKey].values.astype(np.float32)
+    noteIds = scoringRatings[c.noteIdKey].values
+    helpfulScores = scoringRatings[c.helpfulNumKey].values.astype(np.float32)
     # Adjust helpful for somewhat helpful (original helpful used below for priors)
     somewhatMask = helpfulScores == 0.5
     helpfulScores[somewhatMask] = params.somewhatHelpfulValue
@@ -413,30 +546,24 @@ class GaussianScorer(Scorer):
     if params.flip:
       helpfulScores = 1 - helpfulScores
 
-    raterFactors = ratingsForTrainingWithFactors[c.internalRaterFactor1Key].values.astype(
-      np.float32
-    )
+    raterFactors = scoringRatings[c.internalRaterFactor1Key].values.astype(np.float32)
     notHelpfulVariances = (
-      ratingsForTrainingWithFactors.loc[
-        ratingsForTrainingWithFactors[c.helpfulNumKey] == (0 if not params.flip else 1)
-      ]
+      scoringRatings.loc[scoringRatings[c.helpfulNumKey] == (0 if not params.flip else 1)]
       .groupby(c.noteIdKey)[c.internalRaterFactor1Key]
       .agg("mean")
       .reset_index()
     )
     notHelpfulVariances.rename(columns={c.internalRaterFactor1Key: "mean"}, inplace=True)
     allRatings = (
-      ratingsForTrainingWithFactors[[c.noteIdKey, c.internalRaterFactor1Key]]
-      .groupby(c.noteIdKey)
-      .agg("count")
+      scoringRatings[[c.noteIdKey, c.internalRaterFactor1Key]].groupby(c.noteIdKey).agg("count")
     )
     allRatings.rename(columns={c.internalRaterFactor1Key: "count"}, inplace=True)
     notHelpfulVariances = notHelpfulVariances.merge(allRatings, on=c.noteIdKey)
 
     stdWindow = 0.28
-    counts = ratingsForTrainingWithFactors.loc[
-      ratingsForTrainingWithFactors["helpfulNum"] == (0 if not params.flip else 1)
-    ][[c.noteIdKey, c.internalRaterFactor1Key]].merge(notHelpfulVariances, on=c.noteIdKey)
+    counts = scoringRatings.loc[scoringRatings["helpfulNum"] == (0 if not params.flip else 1)][
+      [c.noteIdKey, c.internalRaterFactor1Key]
+    ].merge(notHelpfulVariances, on=c.noteIdKey)
     counts["dist"] = np.abs(counts[c.internalRaterFactor1Key] - counts["mean"])
 
     counts[c.internalRaterFactor1Key] = 1 / (1 + np.exp(-200 * (counts["dist"] - stdWindow / 2)))
@@ -503,7 +630,7 @@ class GaussianScorer(Scorer):
       )
 
     # Compute note priors using average of helpful rater factors - NH rater factors
-    originalHelpful = ratingsForTrainingWithFactors[c.helpfulNumKey].values.astype(np.float32)
+    originalHelpful = scoringRatings[c.helpfulNumKey].values.astype(np.float32)
     if params.flip:
       originalHelpful = 1 - originalHelpful
     adjustedHelpful = (originalHelpful - 0.5) * 2 * raterFactors
@@ -512,32 +639,12 @@ class GaussianScorer(Scorer):
 
     # Smoothing values
     if params.priorFactor:
-      priorValues = (noteFactors[:, None] * centers) / 2 + params.smoothingValue
+      priorValues = params.priorSlope * noteFactors[:, None] * centers + params.smoothingValue
       smoothingValues = np.minimum(priorValues, params.smoothingValue).astype(np.float32)
       if params.minPrior is not None:
         smoothingValues = np.maximum(smoothingValues, params.minPrior).astype(np.float32)
     else:
       smoothingValues = np.full((numNotes, numQuantiles), params.smoothingValue, dtype=np.float32)
-
-    if empiricalPriors is not None:
-      smoothingValues[np.where(np.isin(uniqueNotes, empiricalPriors.index))[0]] = empiricalPriors[
-        quantileCols
-      ].values
-
-    # Ensure notes with fewer than 3 ratings on each side get 0.1 smoothing
-    signCounts = (
-      ratingsForTrainingWithFactors.assign(
-        neg=ratingsForTrainingWithFactors[c.internalRaterFactor1Key] < 0,
-        pos=ratingsForTrainingWithFactors[c.internalRaterFactor1Key] > 0,
-      )
-      .groupby(c.noteIdKey)[["neg", "pos"]]
-      .sum()
-      .astype(int)
-    )
-    insufficientMask = (signCounts["neg"] < 3) | (signCounts["pos"] < 3)
-    insufficientNoteIds = signCounts[insufficientMask].index
-    isInsufficient = np.isin(uniqueNotes, insufficientNoteIds)
-    smoothingValues[isInsufficient] = 0.1
 
     # Smoothing weights
     if params.adaptiveWeightBase is not None:
@@ -549,6 +656,37 @@ class GaussianScorer(Scorer):
     else:
       smoothingWeights = np.full(numNotes, params.smoothingWeight, dtype=np.float32)
     smoothingWeights = smoothingWeights.astype(np.float32)
+
+    if empiricalPriors is not None and len(empiricalPriors) > 0:
+      # Align by noteId so prior rows match uniqueNotes order, and skip if the
+      # prior table has no rows in this batch (or is missing quantile columns).
+      if all(col in empiricalPriors.columns for col in quantileCols):
+        matched = np.isin(uniqueNotes, empiricalPriors.index)
+        if matched.any():
+          rows = np.where(matched)[0]
+          aligned = empiricalPriors.reindex(uniqueNotes[matched])[quantileCols].to_numpy(
+            dtype=smoothingValues.dtype
+          )
+          priorFraction = empirical_prior_weight_fraction(
+            totalRaterWeights[rows], smoothingWeights[rows], params.empiricalPriorMaxDataRatio
+          )
+          smoothingValues[rows] += priorFraction[:, np.newaxis] * (aligned - smoothingValues[rows])
+
+    # Ensure notes with fewer than 3 ratings on each side get 0.1 smoothing
+    signCounts = (
+      scoringRatings.assign(
+        neg=scoringRatings[c.internalRaterFactor1Key] < 0,
+        pos=scoringRatings[c.internalRaterFactor1Key] > 0,
+      )
+      .groupby(c.noteIdKey)[["neg", "pos"]]
+      .sum()
+      .astype(int)
+    )
+    insufficientMask = (signCounts["neg"] < 3) | (signCounts["pos"] < 3)
+    insufficientNoteIds = signCounts[insufficientMask].index
+    isInsufficient = np.isin(uniqueNotes, insufficientNoteIds)
+    smoothingValues[isInsufficient] = 0.1
+
     # Totals with prior
     totalWeightsWithPrior = totalRaterWeights + smoothingWeights[:, None]
     totalValuesWithPrior = totalRaterValues + (smoothingValues * smoothingWeights[:, None])
@@ -575,18 +713,28 @@ class GaussianScorer(Scorer):
     quantileRange: np.array,
     isCrh: bool = True,
     empiricalTotals: Optional[pd.DataFrame] = None,
+    additionalRows: Optional[pd.DataFrame] = None,
+    empiricalCurves: Optional[pd.DataFrame] = None,
   ):
     clippedValues = self._return_all_pts(
       ratingsForTrainingWithFactors,
       quantileRange,
       isCrh=isCrh,
+      additionalRows=additionalRows,
     )
-    if empiricalTotals is not None:
+    if empiricalTotals is not None and len(empiricalTotals) > 0:
       empiricalPriors = lookup_empirical_priors(
-        empiricalTotals, ratingsForTrainingWithFactors, clippedValues
+        empiricalTotals,
+        ratingsForTrainingWithFactors,
+        clippedValues,
+        candidateCurves=empiricalCurves,
       )
       clippedValues = self._return_all_pts(
-        ratingsForTrainingWithFactors, quantileRange, isCrh=isCrh, empiricalPriors=empiricalPriors
+        ratingsForTrainingWithFactors,
+        quantileRange,
+        isCrh=isCrh,
+        empiricalPriors=empiricalPriors,
+        additionalRows=additionalRows,
       )
 
     quantileCols = [f"{x:5.3f}" for x in quantileRange]
@@ -607,6 +755,75 @@ class GaussianScorer(Scorer):
 
     return weightedMean
 
+  def _build_author_helpful_rows(
+    self,
+    ratingsForTrainingWithFactors: pd.DataFrame,
+    noteStatusHistory: pd.DataFrame,
+    prescoringRaterModelOutput: pd.DataFrame,
+  ) -> pd.DataFrame:
+    """Build a small DataFrame containing one synthetic HELPFUL rating per note,
+    cast by that note's author.
+
+    Returned columns are exactly
+    [noteIdKey, raterParticipantIdKey, helpfulNumKey, internalRaterFactor1Key].
+
+    Excluded:
+      - notes whose author has no rater factor (or NaN factor) in
+        prescoringRaterModelOutput,
+      - (note, author) pairs where the author already rated the note in
+        ratingsForTrainingWithFactors (avoids duplicates).
+
+    All intermediate operations use minimal column projections to avoid
+    materializing the full ratings table.
+    """
+    # Narrow projections only.
+    notes = pd.unique(ratingsForTrainingWithFactors[c.noteIdKey])
+    authorMap = noteStatusHistory.loc[
+      noteStatusHistory[c.noteIdKey].isin(notes),
+      [c.noteIdKey, c.noteAuthorParticipantIdKey],
+    ]
+    raterFactors = prescoringRaterModelOutput.loc[
+      prescoringRaterModelOutput[c.internalRaterFactor1Key].notna(),
+      [c.raterParticipantIdKey, c.internalRaterFactor1Key],
+    ]
+    candidate = authorMap.merge(
+      raterFactors,
+      left_on=c.noteAuthorParticipantIdKey,
+      right_on=c.raterParticipantIdKey,
+      how="inner",
+    )
+    # Dedup against existing ratings via MultiIndex.isin on two narrow columns
+    # only (no full-frame copy, no left-merge with NaN dtype side effects).
+    existingIndex = pd.MultiIndex.from_arrays(
+      [
+        ratingsForTrainingWithFactors[c.noteIdKey].values,
+        ratingsForTrainingWithFactors[c.raterParticipantIdKey].values,
+      ]
+    )
+    candidateIndex = pd.MultiIndex.from_arrays(
+      [candidate[c.noteIdKey].values, candidate[c.raterParticipantIdKey].values]
+    )
+    candidate = candidate.loc[~candidateIndex.isin(existingIndex)]
+    candidate = candidate[[c.noteIdKey, c.raterParticipantIdKey, c.internalRaterFactor1Key]].copy()
+    # Match dtypes of the ratings frame so concat does not upcast.
+    helpfulDtype = ratingsForTrainingWithFactors[c.helpfulNumKey].dtype
+    factorDtype = ratingsForTrainingWithFactors[c.internalRaterFactor1Key].dtype
+    candidate[c.helpfulNumKey] = pd.Series(1.0, index=candidate.index, dtype=helpfulDtype)
+    candidate[c.internalRaterFactor1Key] = candidate[c.internalRaterFactor1Key].astype(factorDtype)
+    candidate = candidate[
+      [c.noteIdKey, c.raterParticipantIdKey, c.helpfulNumKey, c.internalRaterFactor1Key]
+    ]
+    # Guardrail: no candidate row should overlap an existing (note, rater) pair.
+    assert (
+      candidate.merge(
+        ratingsForTrainingWithFactors[[c.noteIdKey, c.raterParticipantIdKey]],
+        on=[c.noteIdKey, c.raterParticipantIdKey],
+        how="inner",
+      ).shape[0]
+      == 0
+    ), "author HELPFUL rows must not duplicate existing ratings"
+    return candidate.reset_index(drop=True)
+
   def _calculate_gaussian_scores(
     self,
     ratingsForTraining: pd.DataFrame,
@@ -614,6 +831,8 @@ class GaussianScorer(Scorer):
     crnhQuantileRange: np.array,
     prescoringRaterModelOutput: pd.DataFrame,
     empiricalTotals: Optional[pd.DataFrame] = None,
+    noteStatusHistory: Optional[pd.DataFrame] = None,
+    empiricalCurves: Optional[pd.DataFrame] = None,
   ):
     """Calculate Gaussian convolution scores  on the ratingsForTraining data.
 
@@ -631,11 +850,29 @@ class GaussianScorer(Scorer):
     assert (
       ratingsForTrainingWithFactors.shape[0] == ratingsForTraining.shape[0]
     ), "number of ratings changed"
+    # Author HELPFUL self-rating rows are injected into the CRH pass only.
+    # Skipped when noteStatusHistory is unavailable (e.g. scenario unit tests
+    # that exercise the convolution math directly).
+    authorRows = (
+      self._build_author_helpful_rows(
+        ratingsForTrainingWithFactors, noteStatusHistory, prescoringRaterModelOutput
+      )
+      if noteStatusHistory is not None
+      else None
+    )
     noteParams = self._gaussian_kernel_extrapolator_vectorized(
-      ratingsForTrainingWithFactors, crhQuantileRange, isCrh=True, empiricalTotals=None
+      ratingsForTrainingWithFactors,
+      crhQuantileRange,
+      isCrh=True,
+      empiricalTotals=None,
+      additionalRows=authorRows,
     )
     crnhNoteParams = self._gaussian_kernel_extrapolator_vectorized(
-      ratingsForTrainingWithFactors, crnhQuantileRange, isCrh=False, empiricalTotals=empiricalTotals
+      ratingsForTrainingWithFactors,
+      crnhQuantileRange,
+      isCrh=False,
+      empiricalTotals=empiricalTotals,
+      empiricalCurves=empiricalCurves,
     )
     crnhNoteParams[c.internalNoteInterceptKey] = -crnhNoteParams[c.internalNoteInterceptKey]
     crnhNoteParams.rename(columns={c.internalNoteInterceptKey: "crnhNoteIntercept"}, inplace=True)
@@ -687,6 +924,8 @@ class GaussianScorer(Scorer):
     noteScoresNoCorrelated: Optional[pd.DataFrame] = None,
     noteScoresPopulationSampled: Optional[pd.DataFrame] = None,
     ratingPerNoteLossRatio: Optional[float] = None,
+    empiricalTotals: Optional[pd.DataFrame] = None,
+    empiricalCurves: Optional[pd.DataFrame] = None,
   ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Run the "final" matrix factorization scoring algorithm.
     Accepts prescoring's output as its input, as well as the new ratings and note status history.
@@ -752,6 +991,8 @@ class GaussianScorer(Scorer):
       ]
     if self._saveIntermediateState:
       self.finalRoundRatings = finalRoundRatings
+    # Unused from here on; release it before model fitting builds its own copies.
+    del ratingsForTraining
     assert ratersWithParams.shape[0] == len(np.unique(ratersWithParams[c.raterParticipantIdKey]))
     if self._calculateBins:
       if (
@@ -821,7 +1062,13 @@ class GaussianScorer(Scorer):
       np.unique(raterParams[c.raterParticipantIdKey])
     ), "duplicate rater ids in prescoring rmo"
     noteParams = self._calculate_gaussian_scores(
-      finalRoundRatings, crhQuantileRange, crnhQuantileRange, prescoringRaterModelOutput
+      finalRoundRatings,
+      crhQuantileRange,
+      crnhQuantileRange,
+      prescoringRaterModelOutput,
+      empiricalTotals=empiricalTotals,
+      noteStatusHistory=noteStatusHistory,
+      empiricalCurves=empiricalCurves,
     )
     if self._useMfNoteParams:
       with self.time_block("Get Note Factor from MF"):
@@ -954,6 +1201,10 @@ class GaussianScorer(Scorer):
         minMinorityNetHelpfulRatio=self._minMinorityNetHelpfulRatio,
         crhThresholdNoHighVol=crhThresholdNoHighVol,
         crhThresholdNoCorrelated=crhThresholdNoCorrelated,
+        enableRatioCrnh=self._enableRatioCrnh,
+        largeFactorRequiresCrh=self._largeFactorRequiresCrh,
+        crnhMinSignCount=self._crnhMinSignCount,
+        crnhMinNotHelpfulSignCount=self._crnhMinNotHelpfulSignCount,
       )
       logger.info(f"sn cols: {scoredNotes.columns}")
 
@@ -1007,6 +1258,21 @@ class GaussianScorer(Scorer):
       self.get_prescoring_name()
     ]
 
+    empiricalTotals = scoringArgs.empiricalTotals
+    empiricalCurves = getattr(scoringArgs, "empiricalCurves", None)
+    if empiricalTotals is not None and len(empiricalTotals) == 0:
+      logger.info(f"{self.get_name()}: empiricalTotals is empty; scoring without empirical priors.")
+      empiricalTotals = None
+      empiricalCurves = None
+    elif empiricalTotals is None:
+      logger.info(f"{self.get_name()}: empiricalTotals is None; scoring without empirical priors.")
+    else:
+      nCurves = 0 if empiricalCurves is None else len(empiricalCurves)
+      logger.info(
+        f"{self.get_name()}: using empiricalTotals with {len(empiricalTotals)} candidate notes"
+        f" and {nCurves} persisted curves."
+      )
+
     # Filter raw input
     with self.time_block("Filter input"):
       ratings, noteStatusHistory = self._filter_input(
@@ -1035,6 +1301,8 @@ class GaussianScorer(Scorer):
       prescoringNoteModelOutput=prescoringNoteModelOutput,
       prescoringRaterModelOutput=prescoringRaterModelOutput,
       prescoringMetaScorerOutput=prescoringMetaScorerOutput,
+      empiricalTotals=empiricalTotals,
+      empiricalCurves=empiricalCurves,
     )
     logger.info(
       f"noteScoresNoHighVol Summary {self.get_name()}: length ({len(noteScoresNoHighVol)}), cols ({', '.join(noteScoresNoHighVol.columns)})"
@@ -1077,6 +1345,8 @@ class GaussianScorer(Scorer):
       prescoringNoteModelOutput=prescoringNoteModelOutput,
       prescoringRaterModelOutput=prescoringRaterModelOutput,
       prescoringMetaScorerOutput=prescoringMetaScorerOutput,
+      empiricalTotals=empiricalTotals,
+      empiricalCurves=empiricalCurves,
     )
     logger.info(
       f"noteScoresNoCorrelated Summary {self.get_name()}: length ({len(noteScoresNoCorrelated)}), cols ({', '.join(noteScoresNoCorrelated.columns)})"
@@ -1114,6 +1384,8 @@ class GaussianScorer(Scorer):
         prescoringRaterModelOutput=prescoringRaterModelOutput,
         prescoringMetaScorerOutput=prescoringMetaScorerOutput,
         ratingPerNoteLossRatio=self._populationSampledRatingPerNoteLossRatio,
+        empiricalTotals=empiricalTotals,
+        empiricalCurves=empiricalCurves,
       )
       logger.info(
         f"noteScoresPopulationSampled Summary {self.get_name()}: length ({len(noteScoresPopulationSampled)}), cols ({', '.join(noteScoresPopulationSampled.columns)})"
@@ -1151,6 +1423,8 @@ class GaussianScorer(Scorer):
       noteScoresNoHighVol=noteScoresNoHighVol,
       noteScoresNoCorrelated=noteScoresNoCorrelated,
       noteScoresPopulationSampled=noteScoresPopulationSampled,
+      empiricalTotals=empiricalTotals,
+      empiricalCurves=empiricalCurves,
     )
     logger.info(
       f"noteScores Summary {self.get_name()}: length ({len(noteScores)}), cols ({', '.join(noteScores.columns)})"
